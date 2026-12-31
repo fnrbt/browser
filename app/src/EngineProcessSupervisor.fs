@@ -809,7 +809,8 @@ type SpareWorker =
       Forward: NativeForward
       Launched: int64
       Cancel: CancellationTokenSource
-      EnvFingerprint: string }
+      EnvFingerprint: string
+      VerifiedKey: string }
 
 /// Pre-warmed pool of 1-2 `--engine-script-worker` processes (DOTNET_gcServer=0,
 /// DOTNET_GCHeapHardLimit=18000000) so `new Worker(...)` skips cold CLR + snapshot startup.
@@ -838,7 +839,7 @@ module ScriptSpare =
             try Worker.StartScriptAsync(forward.Handle, cts.Token)
             with ex -> Task.FromException<Worker>(ex)
         started.ContinueWith(Action<Task<Worker>>(fun t -> if t.IsFaulted then t.Exception |> ignore), TaskScheduler.Default) |> ignore
-        slots.Enqueue({ Started = started; Forward = forward; Launched = launched; Cancel = cts; EnvFingerprint = "" })
+        slots.Enqueue({ Started = started; Forward = forward; Launched = launched; Cancel = cts; EnvFingerprint = ""; VerifiedKey = "" })
 
     let private fill () =
         let limit = targetCount ()
@@ -897,26 +898,39 @@ module ScriptSpare =
             return! Worker.StartScriptAsync(nativeHandler, token)
     }
 
-/// One document worker started ahead of navigation. Starting a worker (process, runtime, engine
-/// image) is most of what opening a VM tab costs; a navigation takes the spare that is already
-/// running or starting, and the next one is started after that document has opened. Off until
-/// a browser run asks for it (`enable`): tests and tools start their workers themselves.
+/// Pre-warmed pool of up to 2 document workers started ahead of navigation. Starting a worker
+/// (process, runtime, engine image) is most of what opening a VM tab costs; a navigation takes
+/// the oldest compatible spare that is already running or starting, and missing spares are
+/// replenished after the document opens. Off until a browser run asks for it (`enable`): tests
+/// and tools start their workers themselves.
 module Spare =
     let private gate = obj()
     let mutable private wanted = false
-    let mutable private slot: SpareWorker option = None
     let mutable private hooked = false
+    let private slots = Queue<SpareWorker>()
     let mutable private consecutiveFailures = 0
     let mutable private replenishCts: CancellationTokenSource = null
+    let private configuredMaxSlots =
+        match Int32.TryParse(Environment.GetEnvironmentVariable "BROWSER_VM_SPARE_SLOTS") with
+        | true, n -> max 0 (min 2 n)
+        | _ -> 2
+    let private targetCount () =
+        if not constrainedMemory then configuredMaxSlots
+        elif hasActiveWorkers () then 0
+        else min 1 configuredMaxSlots
+    // JS_SNAPSHOT_VERIFIED_KEY is intentionally NOT in envVars: Main.fs starts slot 0
+    // before configureVm() sets it, so including it unconditionally discards the launch spare.
     let private envVars =
         [| "BROWSER_DOCUMENT_TIMEOUT_S"; "BROWSER_OVERLAY_SCROLLBARS"; "BROWSER_PAGE_CONSOLE"
            "BROWSER_REPLAY_DATE_MS"; "BROWSER_HTTP_CACHE_MODE"; "JS_SNAPSHOT_LOAD"
            "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_REQUIRED"; "JS_SNAPSHOT_ALLOW_STALE"
-           // JS_SNAPSHOT_VERIFIED_KEY is intentionally excluded: Main.fs launches slot 0
-           // before configureVm() sets it, so including it discards the launch spare.
            "JS_HEAP_SIZE_MB"; "JS_GC_NURSERY_KB"; "JS_PERFMAP"; "JS_BUILTIN_COUNTERS"
            "JS_GC_PAUSE_LOG"; "WASM_TIER_TRACE"; "JS_TIER_TRACE"; "WASM_PAGE_TRACE"
            "ENGINE_START_LOG" |]
+    let private currentVerifiedKey () =
+        match Environment.GetEnvironmentVariable "JS_SNAPSHOT_VERIFIED_KEY" with
+        | null -> ""
+        | v -> v
     let private currentEnvFingerprint () =
         let sb = System.Text.StringBuilder(256)
         sb.Append(Environment.CurrentDirectory).Append('\u0000') |> ignore
@@ -924,6 +938,9 @@ module Spare =
             let v = Environment.GetEnvironmentVariable name
             sb.Append(name).Append('=').Append(if isNull v then "" else v).Append('\u0000') |> ignore
         sb.ToString()
+    let private isCompatible (spare: SpareWorker) (fp: string) (verifiedKey: string) =
+        spare.EnvFingerprint = fp
+        && (String.IsNullOrEmpty spare.VerifiedKey || spare.VerifiedKey = verifiedKey)
     let private discard (spare: SpareWorker) =
         try spare.Cancel.Cancel() with _ -> ()
         if spare.Started.IsCompletedSuccessfully then
@@ -939,55 +956,70 @@ module Spare =
             try replenishCts.Cancel() with _ -> ()
             try replenishCts.Dispose() with _ -> ()
             replenishCts <- null
+    let private removeFromQueue (target: SpareWorker) =
+        if slots.Count > 0 then
+            let mutable removed = false
+            let keep = slots.Count
+            for _ = 1 to keep do
+                let item = slots.Dequeue()
+                if not removed && Object.ReferenceEquals(item, target) then
+                    removed <- true
+                else
+                    slots.Enqueue(item)
+            removed
+        else false
     let private launch () =
         let forward = NativeForward()
         let launched = App.EngineAttribution.now ()
         let cts = new CancellationTokenSource()
         let fp = currentEnvFingerprint ()
+        let vkey = currentVerifiedKey ()
         let started =
             try Worker.StartSpareAsync(forward.Handle, TimeSpan.FromSeconds(30.0), TimeSpan.FromSeconds(30.0), cts.Token)
             with ex -> Task.FromException<Worker>(ex)
-        let spare = { Started = started; Forward = forward; Launched = launched; Cancel = cts; EnvFingerprint = fp }
+        let spare = { Started = started; Forward = forward; Launched = launched; Cancel = cts; EnvFingerprint = fp; VerifiedKey = vkey }
         started.ContinueWith(Action<Task<Worker>>(fun t ->
             if t.IsFaulted then
                 t.Exception |> ignore
                 let evict = lock gate (fun () ->
-                    match slot with
-                    | Some cur when Object.ReferenceEquals(cur, spare) ->
-                        slot <- None
+                    if removeFromQueue spare then
                         consecutiveFailures <- consecutiveFailures + 1
                         true
-                    | _ -> false)
+                    else false)
                 if evict then try cts.Dispose() with _ -> ()
             elif t.IsCompletedSuccessfully then
                 let w = t.Result
                 w.Completion.ContinueWith(Action<Task<Result<unit, string>>>(fun _ ->
                     let evict = lock gate (fun () ->
-                        match slot with
-                        | Some cur when Object.ReferenceEquals(cur, spare) ->
-                            slot <- None
+                        if removeFromQueue spare then
                             consecutiveFailures <- consecutiveFailures + 1
                             true
-                        | _ -> false)
+                        else false)
                     if evict then
                         try (w :> IDisposable).Dispose() with _ -> ()
                         try cts.Dispose() with _ -> ()), TaskScheduler.Default) |> ignore), TaskScheduler.Default) |> ignore
-        slot <- Some spare
+        slots.Enqueue(spare)
+    let private fillLocked () =
+        let limit = targetCount ()
+        while wanted && consecutiveFailures < 3 && slots.Count < limit do
+            launch ()
     let private removeAll (waitMs: int) =
-        let current = lock gate (fun () ->
+        let drained = lock gate (fun () ->
             wanted <- false
             cancelReplenish ()
-            let s = slot
-            slot <- None
-            s)
-        match current with
-        | Some spare ->
-            discard spare
-            if waitMs > 0 && spare.Started.IsCompletedSuccessfully then
-                try spare.Started.Result.Completion.Wait(waitMs) |> ignore with _ -> ()
-        | None -> ()
+            let arr = slots.ToArray()
+            slots.Clear()
+            arr)
+        for spare in drained do discard spare
+        if waitMs > 0 && drained.Length > 0 then
+            let sw = Stopwatch.StartNew()
+            for spare in drained do
+                if spare.Started.IsCompletedSuccessfully then
+                    let rem = waitMs - int sw.ElapsedMilliseconds
+                    if rem > 0 then
+                        try spare.Started.Result.Completion.Wait(rem) |> ignore with _ -> ()
         ScriptSpare.disable ()
-    /// Start keeping a spare (now, if there is none).
+    /// Start keeping up to `targetCount ()` spares (now, if below target).
     let enable () =
         lock gate (fun () ->
             wanted <- true
@@ -995,30 +1027,39 @@ module Spare =
             if not hooked then
                 hooked <- true
                 AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> removeAll 500)
-            if slot.IsNone && not (constrainedMemory && hasActiveWorkers ()) then launch ())
-    /// Stop keeping a spare and close the one there is.
+            fillLocked ())
+    /// Stop keeping spares and close all queued ones.
     let disable () = removeAll 500
     let isEnabled () = lock gate (fun () -> wanted)
-    /// Completes when the current spare (if any) has started or failed to.
+    /// Completes when all currently queued spares have started or failed to.
     let started () : Task =
-        match lock gate (fun () -> slot) with
-        | Some spare -> spare.Started.ContinueWith(Action<Task<Worker>>(fun _ -> ()), TaskScheduler.Default)
-        | None -> Task.CompletedTask
-    /// Start the next spare if one is wanted and there is none.
-    let replenish () =
+        let tasks = lock gate (fun () ->
+            slots |> Seq.map (fun s -> s.Started.ContinueWith(Action<Task<Worker>>(fun _ -> ()), TaskScheduler.Default)) |> Seq.toArray)
+        if tasks.Length = 0 then Task.CompletedTask else Task.WhenAll(tasks)
+    /// True if a queued spare is already started, live, and env-compatible.
+    let hasReady () =
+        let fp = currentEnvFingerprint ()
+        let vkey = currentVerifiedKey ()
         lock gate (fun () ->
-            if wanted && slot.IsNone && consecutiveFailures < 3 && not (constrainedMemory && hasActiveWorkers ()) then launch ())
-    /// How long after a navigation took the spare the next one starts (BROWSER_VM_SPARE_DELAY_MS,
+            slots |> Seq.exists (fun s ->
+                isCompatible s fp vkey
+                && s.Started.IsCompletedSuccessfully
+                && not s.Started.Result.Completion.IsCompleted))
+    /// Start spares up to target if wanted.
+    let replenish () =
+        lock gate (fun () -> fillLocked ())
+    /// How long after a navigation took a spare the next one starts (BROWSER_VM_SPARE_DELAY_MS,
     /// default 500).
     let replenishDelay =
         match Int32.TryParse(Environment.GetEnvironmentVariable "BROWSER_VM_SPARE_DELAY_MS") with
         | true, ms when ms >= 0 -> TimeSpan.FromMilliseconds(float ms)
         | _ -> TimeSpan.FromMilliseconds(500.0)
-    /// Start the next spare after `replenishDelay`.
+    /// Start missing spares after `replenishDelay`.
     let replenishLater () =
         let token =
             lock gate (fun () ->
-                if not wanted || consecutiveFailures >= 3 || (constrainedMemory && hasActiveWorkers ()) then
+                let limit = targetCount ()
+                if not wanted || consecutiveFailures >= 3 || slots.Count >= limit then
                     None
                 else
                     cancelReplenish ()
@@ -1030,15 +1071,18 @@ module Spare =
             Task.Delay(replenishDelay, tok).ContinueWith(Action<Task>(fun t ->
                 if not t.IsCanceled then replenish ()), TaskScheduler.Default) |> ignore
         | None -> ()
-    /// The spare, if there is one matching current env/cwd; the caller owns it.
+    /// The oldest spare matching current env/cwd; the caller owns it.
     let take () =
-        let mismatch, taken =
+        let fp = currentEnvFingerprint ()
+        let vkey = currentVerifiedKey ()
+        let mismatched = ResizeArray<SpareWorker>()
+        let taken =
             lock gate (fun () ->
-                match slot with
-                | Some spare ->
-                    slot <- None
-                    if spare.EnvFingerprint <> currentEnvFingerprint () then
-                        Some spare, None
+                let mutable found = None
+                while found.IsNone && slots.Count > 0 do
+                    let spare = slots.Dequeue()
+                    if not (isCompatible spare fp vkey) then
+                        mismatched.Add(spare)
                     else
                         consecutiveFailures <- 0
                         Interlocked.Increment(&activeDocWorkers) |> ignore
@@ -1050,7 +1094,7 @@ module Spare =
                                 t.Result.Completion.ContinueWith(Action<Task<Result<unit, string>>>(fun _ -> onDone ()), TaskScheduler.Default) |> ignore
                             else
                                 onDone ()), TaskScheduler.Default) |> ignore
-                        None, Some spare
-                | None -> None, None)
-        mismatch |> Option.iter discard
+                        found <- Some spare
+                found)
+        for s in mismatched do discard s
         taken

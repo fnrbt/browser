@@ -112,7 +112,7 @@ let private createState width height =
         DomRoot = None
         Stylesheet = Browser.CssParser.parse ""
         LayoutRoot = None
-        LayoutCache = Map.empty
+        LayoutCache = Browser.IncrementalLayout.emptyLayoutCache ()
         ContentCmds = []
         ContentHeight = 0.0
         ScrollY = 0.0
@@ -321,7 +321,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
 
         state.DomRoot <- Some mutableRoot
         state.Stylesheet <- stylesheet
-        state.LayoutCache <- Map.empty
+        state.LayoutCache <- Browser.IncrementalLayout.emptyLayoutCache ()
         state.LayoutRoot <- None
         state.ScrollY <- 0.0
         state.ContentDirty <- true
@@ -617,7 +617,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (chrome: Element
                 let contentY = y - chromeH + state.ScrollY
                 let changed = Browser.Interactive.updateHoverState contentX contentY layoutRoot domRoot
                 if changed then
-                    state.LayoutCache <- Map.empty
+                    state.LayoutCache <- Browser.IncrementalLayout.emptyLayoutCache ()
                     state.ContentDirty <- true
             | _ -> ()
         else

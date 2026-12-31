@@ -585,7 +585,7 @@ let private glCall (ctxId: int64) (op: int64) (arg: int64) : int64 =
                             gl.ReadPixels(int a.[0], int a.[1], rw, rh, uint32 a.[4], uint32 a.[5], dst)
                             int64 total
                 | 125 ->
-                    // present() -> renders top-down RGBA into reusable scratch and copies directly into canvas SHM Span<byte>.
+                    // present() -> renders top-down RGBA directly into canvas SHM Span<byte> (zero presentScratch copy).
                     // Returns shmOffset (>= 0), -2L when staged in realm (SHM full / unavailable), or -1L on invalid dimensions.
                     let w, h = gl.Width, gl.Height
                     let rowBytes64 = int64 w * 4L
@@ -594,20 +594,26 @@ let private glCall (ctxId: int64) (op: int64) (arg: int64) : int64 =
                         -1L
                     else
                         let total = int (rowBytes64 * int64 h)
-                        let dst = realm.GetPresentScratch(cid, total)
-                        gl.PresentRgbaTopDown dst
                         let struct (shmPtr, shmOff) = beginCanvasShmFn total
-                        let offset =
-                            if shmPtr <> 0n && shmOff >= 0 then
-                                ReadOnlySpan<byte>(dst, 0, total).CopyTo(Span<byte>(shmPtr.ToPointer(), total))
-                                commitCanvasShmFn shmOff total
+                        if shmPtr <> 0n && shmOff >= 0 then
+                            gl.PresentRgbaTopDown(Span<byte>(shmPtr.ToPointer(), total))
+                            let offset = commitCanvasShmFn shmOff total
+                            if offset >= 0 then int64 offset
                             else
-                                stageCanvasShmFn dst
-                        if offset >= 0 then int64 offset
+                                let fallback = GC.AllocateUninitializedArray<byte> total
+                                ReadOnlySpan<byte>(shmPtr.ToPointer(), total).CopyTo(Span<byte>(fallback))
+                                realm.SetStaged(cid, fallback)
+                                realm.LogPresentOverflowOnce(sprintf "present SHM commit failed for %dx%d (%d bytes); staged in realm (sentinel -2)" w h total)
+                                -2L
                         else
-                            realm.SetStaged(cid, Array.copy dst)
-                            realm.LogPresentOverflowOnce(sprintf "present SHM unavailable/full for %dx%d (%d bytes); staged in realm (sentinel -2)" w h total)
-                            -2L
+                            let dst = realm.GetPresentScratch(cid, total)
+                            gl.PresentRgbaTopDown dst
+                            let offset = stageCanvasShmFn dst
+                            if offset >= 0 then int64 offset
+                            else
+                                realm.SetStaged(cid, Array.copy dst)
+                                realm.LogPresentOverflowOnce(sprintf "present SHM unavailable/full for %dx%d (%d bytes); staged in realm (sentinel -2)" w h total)
+                                -2L
                 | _ -> -1L
     with ex ->
         if Environment.GetEnvironmentVariable("WEBGL_TRACE") = "1" then

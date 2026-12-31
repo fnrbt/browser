@@ -74,7 +74,7 @@ let private renderUrl (url: string) (width: int) (height: int) : Framebuffer * s
     let stats = Browser.LayoutService.createStats()
     let (layoutBox, _) =
         Browser.LayoutService.layoutRoot
-            mutableRoot (float width) (float height) stylesheet ctx Map.empty stats
+            mutableRoot (float width) (float height) stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats
     let ops = Browser.RenderService.paint layoutBox
     let cmds = Browser.RenderService.translate ops
 
@@ -96,7 +96,7 @@ let private renderWithInteraction (html: string) (css: string) (width: int) (hei
     Browser.InteractiveService.clearRegistry()
     Browser.InteractiveService.registerNode mutableRoot
 
-    let mutable layoutCache : Browser.IncrementalLayout.LayoutCache = Map.empty
+    let mutable layoutCache : Browser.IncrementalLayout.LayoutCache = Browser.IncrementalLayout.emptyLayoutCache ()
     let mutable layoutRoot : Browser.IncrementalLayout.MLayoutBox option = None
     let mutable contentCmds : Cmd list = []
     let mutable contentDirty = true
@@ -132,7 +132,7 @@ let private renderWithInteraction (html: string) (css: string) (width: int) (hei
                     let contentY = y + scrollY
                     let changed = Browser.InteractiveService.updateHoverState x contentY lr mutableRoot
                     if changed then
-                        layoutCache <- Map.empty
+                        layoutCache <- Browser.IncrementalLayout.emptyLayoutCache ()
                         contentDirty <- true
                         iwindow.RequestRedraw()
                 | None -> ()

@@ -270,7 +270,7 @@ let private testHoverInteraction () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, cache) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 400.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
+                mutableRoot 400.0 Map.empty stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
 
         let layoutMs = sw.ElapsedMilliseconds - parseMs
         printfn "      layout: %dms" layoutMs
@@ -359,7 +359,7 @@ let private testContentScroll () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 200.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
+                mutableRoot 200.0 Map.empty stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
         let ops = Browser.Paint.paint layoutBox
         let cmds = Browser.RendererBackend.translate ops
 
@@ -409,7 +409,7 @@ let private testHitTestAccuracy () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 200.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
+                mutableRoot 200.0 Map.empty stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
 
         // Print layout tree positions
         let rec printBoxes indent (box: Browser.IncrementalLayout.MLayoutBox) absX absY =
@@ -508,7 +508,7 @@ let private testHoverWithChromeOffset () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 400.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
+                mutableRoot 400.0 Map.empty stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
 
         // Simulate mouse at screen position (100, chromeH + 50) — should be inside the box
         let screenX = 100.0
@@ -527,7 +527,7 @@ let private testHoverWithChromeOffset () =
             let stats2 = Browser.IncrementalLayout.createStats()
             let (layoutBox2, _) =
                 Browser.IncrementalLayout.layoutIncremental
-                    mutableRoot 400.0 Map.empty stylesheet ctx Map.empty stats2 None None None [] [] [] []
+                    mutableRoot 400.0 Map.empty stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats2 None None None [] [] [] []
             let ops = Browser.Paint.paint layoutBox2
             let cmds = Browser.RendererBackend.translate ops
             let window = App.Sim.SimWindow.SimWindow(400, 200)
@@ -561,7 +561,7 @@ let private testBrowserAppHoverCycle () =
 
         // Mutable state mimicking BrowserApp
         let mutable layoutRoot : Browser.IncrementalLayout.MLayoutBox option = None
-        let mutable layoutCache : Browser.IncrementalLayout.LayoutCache = Map.empty
+        let mutable layoutCache : Browser.IncrementalLayout.LayoutCache = Browser.IncrementalLayout.emptyLayoutCache ()
         let mutable contentCmds : Rbt.Renderer.Cmd list = []
         let mutable contentDirty = true
 
@@ -649,7 +649,7 @@ let private testRasterBenchmark () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 1024.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
+                mutableRoot 1024.0 Map.empty stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
         let ops = Browser.Paint.paint layoutBox
         let cmds = Browser.RendererBackend.translate ops
         let pipelineMs = sw.ElapsedMilliseconds
@@ -855,7 +855,7 @@ let private testExternalStylesheet () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 200.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
+                mutableRoot 200.0 Map.empty stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
         let ops = Browser.Paint.paint layoutBox
         let cmds = Browser.RendererBackend.translate ops
 
@@ -951,7 +951,7 @@ let private testResponsiveLayout () =
                 let dom = Browser.HtmlParser.parse "<html><body><img src='photo.png'></body></html>"
                 let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory()) dom
                 let rules = Browser.CssParser.parse ("img {display:block;width:200px;" + css + "}")
-                let box, _ = Browser.IncrementalLayout.layoutRoot root 800.0 600.0 rules Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+                let box, _ = Browser.IncrementalLayout.layoutRoot root 800.0 600.0 rules Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
                 let rec find (b: Browser.IncrementalLayout.MLayoutBox) =
                     if b.tag = "img" then Some (b.width, b.height) else b.children |> List.tryPick find
                 find box)
@@ -977,7 +977,7 @@ let private testResponsiveLayout () =
                 let stats = Browser.IncrementalLayout.createStats()
                 Browser.ImageSource.setDevicePixelRatio 2.0
                 let (box, _) =
-                    Browser.IncrementalLayout.layoutRoot root 1024.0 768.0 (Browser.CssParser.parse "") Browser.Units.Context.defaults Map.empty stats
+                    Browser.IncrementalLayout.layoutRoot root 1024.0 768.0 (Browser.CssParser.parse "") Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats
                 let rec find (b: Browser.IncrementalLayout.MLayoutBox) =
                     if b.tag = "img" then Some b else b.children |> List.tryPick find
                 match find box with
@@ -993,7 +993,7 @@ let private testResponsiveLayout () =
             let root = Browser.MutableDom.fromDomNode factory dom
             let stats = Browser.IncrementalLayout.createStats()
             let (box, _) =
-                Browser.IncrementalLayout.layoutRoot root 1024.0 768.0 (Browser.CssParser.parse "") Browser.Units.Context.defaults Map.empty stats
+                Browser.IncrementalLayout.layoutRoot root 1024.0 768.0 (Browser.CssParser.parse "") Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats
             let rec find (b: Browser.IncrementalLayout.MLayoutBox) =
                 if b.tag = "img" then Some b else b.children |> List.tryPick find
             match find box with
@@ -2178,7 +2178,7 @@ let private testGradientBarePercentageHint () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
         let ops = Browser.Paint.paint layoutBox
         let midpointEmitted =
             ops
@@ -2221,7 +2221,7 @@ let private testBrokenImageAltAndPictureFallbackPaint () =
                 Browser.EngineResources.renderSettled (fun () ->
                     let (layoutBox, _) =
                         Browser.IncrementalLayout.layoutIncremental
-                            mutableRoot 400.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                            mutableRoot 400.0 Map.empty stylesheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
                     Browser.Paint.paint layoutBox)
             let altPainted =
                 ops |> List.exists (function
@@ -2283,7 +2283,7 @@ let private testBackgroundMixedUrlGradientLayerOrder () =
                     Browser.EngineResources.renderSettled (fun () ->
                         let (layoutBox, _) =
                             Browser.IncrementalLayout.layoutIncremental
-                                mutableRoot 80.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                                mutableRoot 80.0 Map.empty stylesheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
                         Browser.Paint.paint layoutBox)
                 ops
                 |> List.choose (function
@@ -2451,7 +2451,7 @@ let private testBackgroundAttachmentFixedUsesViewport () =
                     Browser.EngineResources.renderSettled (fun () ->
                         let (layoutBox, _) =
                             Browser.IncrementalLayout.layoutIncremental
-                                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
                         Browser.Paint.paint layoutBox)
                 let imageRects =
                     ops
@@ -4604,7 +4604,7 @@ let private testNegativeBottomMarginCollapseTransfersOut () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
         let rec findById id (box: Browser.IncrementalLayout.MLayoutBox) =
             if Map.tryFind "id" box.attrs = Some id then Some box
             else box.children |> List.tryPick (findById id)
@@ -4637,7 +4637,7 @@ let private testEmptyBlockMarginsCollapseThrough () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
         let rec findById id (box: Browser.IncrementalLayout.MLayoutBox) =
             if Map.tryFind "id" box.attrs = Some id then Some box
             else box.children |> List.tryPick (findById id)
@@ -4671,7 +4671,7 @@ let private testNestedEmptyBlockMarginsCollapseThroughParent () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
         let rec findById id (box: Browser.IncrementalLayout.MLayoutBox) =
             if Map.tryFind "id" box.attrs = Some id then Some box
             else box.children |> List.tryPick (findById id)
@@ -4823,7 +4823,7 @@ let private layoutFor (html: string) (width: float) =
     Browser.EngineResources.renderSettled (fun () ->
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot width Map.empty stylesheet ctx Map.empty stats None (Some indexed) (Some styleCache) [] [] [] []
+                mutableRoot width Map.empty stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats None (Some indexed) (Some styleCache) [] [] [] []
         layoutBox)
 
 let private testGridTemplateAreasParsing () =
@@ -5478,7 +5478,7 @@ let private testNestedRelativeFlexRowsAreLinear () =
             let stats = Browser.IncrementalLayout.createStats()
             let root, _, _, _ =
                 Browser.EngineResources.renderSettled (fun () ->
-                    Browser.IncrementalLayout.layoutRootOptimized mutableRoot 400.0 300.0 stylesheet ctx Map.empty stats)
+                    Browser.IncrementalLayout.layoutRootOptimized mutableRoot 400.0 300.0 stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats)
             let first = textBoxes root |> List.tryHead
             measures < 2000 && (first |> Option.exists (fun b -> b.width > 0.0)),
             sprintf "measures=%d depth=%d" measures depth
@@ -5548,7 +5548,7 @@ let private incrementalLayoutAgainstFullLayout (hasRule: string) =
             let stats = Browser.IncrementalLayout.createStats()
             let (box, next, _, _) = Browser.IncrementalLayout.layoutRootOptimized root 800.0 600.0 sheet ctx cache stats
             box, next, stats
-        let (_, firstCache, firstStats) = layout Map.empty
+        let (_, firstCache, firstStats) = layout (Browser.IncrementalLayout.emptyLayoutCache ())
         let mutable cache = firstCache
         let failures = ResizeArray<string>()
         let steps : (string * (unit -> unit)) list =
@@ -5577,7 +5577,7 @@ let private incrementalLayoutAgainstFullLayout (hasRule: string) =
             let (incremental, next, stats) = layout cache
             cache <- next
             hits <- hits + stats.cacheHits
-            let (full, _, _) = layout Map.empty
+            let (full, _, _) = layout (Browser.IncrementalLayout.emptyLayoutCache ())
             if dump incremental <> dump full then failures.Add name
         let (_, _, leafStats) =
             Browser.MutableDom.setAttribute (byId "leaf") "title" "changed"
@@ -5656,14 +5656,14 @@ let private testHasAttributeAnchorAndInnerTagFiltering () =
             let stats = Browser.IncrementalLayout.createStats()
             let (box, next, _, _) = Browser.IncrementalLayout.layoutRootOptimized root 800.0 600.0 sheet ctx cache stats
             box, next, stats
-        let (_, firstCache, firstStats) = layout Map.empty
+        let (_, firstCache, firstStats) = layout (Browser.IncrementalLayout.emptyLayoutCache ())
         let mutable cache = firstCache
         let failures = ResizeArray<string>()
         let checkStep name change =
             change ()
             let (incremental, next, stats) = layout cache
             cache <- next
-            let (full, _, _) = layout Map.empty
+            let (full, _, _) = layout (Browser.IncrementalLayout.emptyLayoutCache ())
             if dump incremental <> dump full then failures.Add name
             stats
         // Editing an unrelated <span> must NOT trigger body:has(x-header:not(.fixed)), .post:not(:has(x-bar)), or #doctype * ~ *
@@ -5766,14 +5766,14 @@ let private testHasInnerKeyPruning () =
             let stats = Browser.IncrementalLayout.createStats()
             let (box, next, _, _) = Browser.IncrementalLayout.layoutRootOptimized root 800.0 600.0 sheet ctx cache stats
             box, next, stats
-        let (_, firstCache, firstStats) = layout Map.empty
+        let (_, firstCache, firstStats) = layout (Browser.IncrementalLayout.emptyLayoutCache ())
         let mutable cache = firstCache
         let failures = ResizeArray<string>()
         let checkStep name change =
             change ()
             let (incremental, next, stats) = layout cache
             cache <- next
-            let (full, _, _) = layout Map.empty
+            let (full, _, _) = layout (Browser.IncrementalLayout.emptyLayoutCache ())
             if dump incremental <> dump full then failures.Add name
             stats
         let scriptStats = checkStep "append script to body" (fun () ->
@@ -5853,14 +5853,14 @@ let private testShadowSlotIncrementalLayoutAndCanonical () =
             stats.selectors <- Some (Browser.IncrementalLayout.layoutSelectors ())
             let (box, next, _, _) = Browser.IncrementalLayout.layoutRootOptimized root 800.0 600.0 sheet ctx cache stats
             box, next, stats
-        let (_, firstCache, firstStats) = layout Map.empty
+        let (_, firstCache, firstStats) = layout (Browser.IncrementalLayout.emptyLayoutCache ())
         let mutable cache = firstCache
         let failures = ResizeArray<string>()
         let checkStep name change =
             change ()
             let (incremental, next, stats) = layout cache
             cache <- next
-            let (full, _, _) = layout Map.empty
+            let (full, _, _) = layout (Browser.IncrementalLayout.emptyLayoutCache ())
             if dump incremental <> dump full then failures.Add name
             stats
         // Light-DOM change inside slotted .row: unchanged slotted .card siblings must be reused
@@ -6060,7 +6060,7 @@ let private testHasDirtyAncestorDoesNotViralCascade () =
         let unrelated = (findId "unrelated" root).Value
         let cell = (findId "cell" root).Value
         let stats1 = Browser.IncrementalLayout.createStats()
-        let _, cache1, _, _ = Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet ctx Map.empty stats1
+        let _, cache1, _, _ = Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats1
         let hasMarked = ResizeArray<int>()
         let stats2 = Browser.IncrementalLayout.createStats()
         stats2.traceDependent <- Some (fun n why -> if why = ":has" then hasMarked.Add n.id)
@@ -6103,7 +6103,7 @@ let private testDefinedAndShadowAttachDoNotTriggerClassSiblingWave () =
         Browser.MutableDom.setCustomElementState first 2
         Browser.MutableDom.setCustomElementState defFirst 2
         let stats1 = Browser.IncrementalLayout.createStats()
-        let _, cache1, _, _ = Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet ctx Map.empty stats1
+        let _, cache1, _, _ = Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats1
         let siblingMarked1 = ResizeArray<int>()
         let stats2 = Browser.IncrementalLayout.createStats()
         stats2.traceDependent <- Some (fun n why -> if why = "sibling" then siblingMarked1.Add n.id)
@@ -6198,7 +6198,7 @@ let private testShadowMutationPreservesCleanSiblingsAndSlottedLightChildren () =
         for c in [ styleEl; s1; s2; p1; p2; slotAEl; slotDefEl ] do
             Browser.MutableDom.appendChild sr c
         let stats1 = Browser.IncrementalLayout.createStats()
-        let _, cache1, _, _ = Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet ctx Map.empty stats1
+        let _, cache1, _, _ = Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats1
         // Non-slot, non-style child mutation in shadow root reuses clean shadow & slotted siblings
         Browser.MutableDom.setAttribute s1 "style" "height: 30px; width: 90px;"
         let stats2 = Browser.IncrementalLayout.createStats()
@@ -6256,7 +6256,7 @@ let private testSelectiveImageEvictionWithDisplayContentsAndSlottedImage () =
                 let coversFlatAncestors =
                     idSet.Contains img.id && idSet.Contains slotEl.id && idSet.Contains sr.id && idSet.Contains host.id
                 let selective = Browser.VmDocument.invalidateIntrinsicImageLayout doc idSet
-                let keptOther = Map.containsKey other.id doc.Cache
+                let keptOther = doc.Cache.Entries.ContainsKey other.id
                 let passed = safeWithContents && coversFlatAncestors && selective && keptOther
                 passed, sprintf "safeWithContents=%b coversFlat=%b selective=%b keptOther=%b" safeWithContents coversFlatAncestors selective keptOther
     )
@@ -6484,7 +6484,7 @@ let private testVideoSizeChangeInvalidatesOnlyVideoPath () =
                             | _ -> ())
                 doc.Resources.VideoSizes.[vid.id] <- 640, 360
                 Browser.VmDocument.invalidateVideoLayout doc vid
-                let cacheKept = doc.Cache.Count >= 4
+                let cacheKept = doc.Cache.Entries.Count >= 4
                 let box2 = Browser.VmDocument.layout doc 800.0 600.0
                 let vidBox = (findBoxId vid.id box2).Value
                 let hasVideoTrace = traces |> Seq.exists (fun s -> s.StartsWith("evict video node="))
@@ -6857,7 +6857,7 @@ let private testStyleInputsCacheSharesAcrossDistinctNonInheritedParents () =
         let stats = Browser.IncrementalLayout.createStats()
         let work = Browser.Cascade.createStyleCacheWork ()
         stats.styleWork <- Some work
-        ignore (Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty stats)
+        ignore (Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats)
         let passed = work.InputHits >= 8
         passed, sprintf "inputHits=%d inputMisses=%d internMisses=%d" work.InputHits work.InputMisses work.InternMisses
     )
@@ -6882,7 +6882,7 @@ let private testFlexUndecodedImageMemoizesAcrossNestedFlexRows () =
         let stats = Browser.IncrementalLayout.createStats()
         let (box, _, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty stats
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats
         ignore box
         let passed = stats.layoutsComputed < 80
         passed, sprintf "layoutsComputed=%d cacheHits=%d" stats.layoutsComputed stats.cacheHits
@@ -6904,7 +6904,7 @@ let private testAlternateLayoutContextPreservation () =
         let s1 = Browser.IncrementalLayout.createStats()
         let (_, c1, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root 800.0 400.0 sheet Browser.Units.Context.defaults Map.empty s1
+                Browser.IncrementalLayout.Standalone root 800.0 400.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) s1
         let s2 = Browser.IncrementalLayout.createStats()
         let (_, c2, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
@@ -6944,7 +6944,7 @@ let private testSubjectOnlySiblingSplicePreservesDescendantsAndAncestorRuleUpdat
         let banner1 = (findClass "banner" root1).Value
         let (_, cache1, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root1 800.0 600.0 sheet1 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+                Browser.IncrementalLayout.Standalone root1 800.0 600.0 sheet1 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         Browser.MutableDom.removeChild wrap1 banner1
         let sSelf = Browser.IncrementalLayout.createStats()
         let (boxSelf, _, _, _) =
@@ -6967,7 +6967,7 @@ let private testSubjectOnlySiblingSplicePreservesDescendantsAndAncestorRuleUpdat
         let item2 = (findClass "item" root2).Value
         let (boxAncBefore, cache2, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root2 800.0 600.0 sheet2 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+                Browser.IncrementalLayout.Standalone root2 800.0 600.0 sheet2 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let itemBefore = (findBoxId item2.id boxAncBefore).Value.style.Color
         Browser.MutableDom.removeChild wrap2 banner2
         let (boxAnc, _, _, _) =
@@ -7004,7 +7004,7 @@ let private testSubjectOnlyHasPreservesDescendantsAndAncestorHasUpdates () =
         let card1 = (findClass "card" root1).Value
         let (_, cache1, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root1 800.0 600.0 sheet1 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+                Browser.IncrementalLayout.Standalone root1 800.0 600.0 sheet1 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let badge1 = Browser.MutableDom.createElement fac1 "div" [("class", "badge")]
         Browser.MutableDom.appendChild host1 badge1
         let sSelf = Browser.IncrementalLayout.createStats()
@@ -7028,7 +7028,7 @@ let private testSubjectOnlyHasPreservesDescendantsAndAncestorHasUpdates () =
         let inner2 = (findClass "inner" root2).Value
         let (_, cache2, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root2 800.0 600.0 sheet2 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+                Browser.IncrementalLayout.Standalone root2 800.0 600.0 sheet2 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let badge2 = Browser.MutableDom.createElement fac2 "div" [("class", "badge")]
         Browser.MutableDom.appendChild host2 badge2
         let (boxAnc, _, _, _) =
@@ -7091,7 +7091,7 @@ let private testTailwindIsWhereHasAnchors () =
         let peerSib = (findId "peerSib" root).Value
         let (_, c1, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let hasMarked1 = ResizeArray<int>()
         let sUnrel = Browser.IncrementalLayout.createStats()
         sUnrel.traceDependent <- Some (fun n why -> if why = ":has" then hasMarked1.Add n.id)
@@ -7194,7 +7194,7 @@ let private testContainerTypePreservesDescendantLayoutCache () =
         let card = (findClass "card" root).Value
         let (box1, cache1, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let w1 = (findBoxId card.id box1).Value.width
         let s2 = Browser.IncrementalLayout.createStats()
         let (_, cache2, _, _) =
@@ -7240,7 +7240,7 @@ let private testDescendantHasUniversalAnchorAvoidsHtmlDirtying () =
         let target = (findId "target" root).Value
         let (_, c1, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let outerDiv = Browser.MutableDom.createElement factory "div" []
         Browser.MutableDom.appendChild outer outerDiv
         let sUnrel = Browser.IncrementalLayout.createStats()
@@ -7293,7 +7293,7 @@ let private testHasSiblingAndSectionSiblingStopDescendantInvalidationAndDomino (
         let s2 = (findId "s2" root).Value
         let (box1, c1, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let wBefore = (findBoxId s2.id box1).Value.width
         Browser.MutableDom.removeChild mid fill
         let stats2 = Browser.IncrementalLayout.createStats()
@@ -7331,7 +7331,7 @@ let private testThreeWaySiblingChainingStillPropagates () =
         let c = (findId "c" root).Value
         let (b1, cache1, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let w1 = (findBoxId c.id b1).Value.width
         Browser.MutableDom.setAttribute a "class" "box a on"
         let (b2, _, _, _) =
@@ -7377,7 +7377,7 @@ let private testContainerQueryIndexedAndMemoizedAcrossFlex () =
         let item1 = (findId "item1" root).Value
         let (box1, c1, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let bW1 = (findBoxId badge.id box1).Value.width
         let iW1 = (findBoxId item1.id box1).Value.width
         Browser.MutableDom.setStyle outer "width" "360px"
@@ -7423,7 +7423,7 @@ let private testPersistentFlexMeasurementsSkipsCleanFlexSibling () =
         stats1.selectors <- Some (Browser.IncrementalLayout.layoutSelectorsWithCaches (System.Collections.Generic.Dictionary()) flexMemo)
         let (box1, c1, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty stats1
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats1
         let h1 = (findBoxId heavy.id box1).Value.height
         let extra = Browser.MutableDom.createElement factory "div" [("style", "height: 15px;")]
         Browser.MutableDom.appendChild live extra
@@ -7486,7 +7486,7 @@ let private testPersistentFlexFinalMemoSkipsCleanDescendantsInsideDirtyFlexItem 
         s1.selectors <- Some (Browser.IncrementalLayout.layoutSelectorsWithFlexCaches (System.Collections.Generic.Dictionary()) flexMemo flexFinalMemo)
         let (box1, c1, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty s1
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) s1
         let csH1 = (findBoxId cleanSection.id box1).Value.height
         Browser.MutableDom.appendChild liveCard (Browser.MutableDom.createElement factory "div" [("style", "height: 12px;")])
         let s2 = Browser.IncrementalLayout.createStats()
@@ -7543,7 +7543,7 @@ let private testSharedBaseStyleAcrossDistinctShadowRoots () =
         let stats = Browser.IncrementalLayout.createStats()
         let (box, _, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty stats
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats
         let rec findBoxId id (b: Browser.IncrementalLayout.MLayoutBox) =
             if b.nodeId = id then Some b else b.children |> List.tryPick (findBoxId id)
         let boxA = findBoxId innerA.id box
@@ -7578,7 +7578,7 @@ let private testAbsoluteChildInsideFlexItemLaidOutOncePerPass () =
         let stats = Browser.IncrementalLayout.createStats()
         let (box, _, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty stats
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats
         let rec findAbs (parentX: float) (parentY: float) (b: Browser.IncrementalLayout.MLayoutBox) =
             let ax = parentX + b.x
             let ay = parentY + b.y
@@ -7623,7 +7623,7 @@ let private testStaticDescendantHitsCacheWhenContainerPositionedSizeChanges () =
         let stats1 = Browser.IncrementalLayout.createStats()
         let (_, cache1, _, _) =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty stats1
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats1
         Browser.MutableDom.setAttribute outer "style" "height: 400px"
         let stats2 = Browser.IncrementalLayout.createStats()
         let (box2, _, _, _) =
@@ -7676,7 +7676,7 @@ let private testSlottedGridItemMemoizesFlexMeasurement () =
         let stats = Browser.IncrementalLayout.createStats()
         let _ =
             Browser.IncrementalLayout.layoutViewportPass
-                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty stats
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats
         let passed = stats.layoutsComputed < 60
         passed, sprintf "layoutsComputed=%d cacheHits=%d" stats.layoutsComputed stats.cacheHits
     )
@@ -7710,7 +7710,7 @@ let private testHostSlottedCombinatorAndSpinnerHide () =
             if b.nodeId = id then Some b else b.children |> List.tryPick (findBoxId id)
         let layoutOnce () =
             let stats = Browser.IncrementalLayout.createStats()
-            let (box, _, _, _) = Browser.IncrementalLayout.layoutRootOptimized root 400.0 300.0 sheet ctx Map.empty stats
+            let (box, _, _, _) = Browser.IncrementalLayout.layoutRootOptimized root 400.0 300.0 sheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats
             findBoxId spin.id box
         let hiddenBox = layoutOnce ()
         Browser.MutableDom.setAttribute ui "loading" ""
@@ -7743,7 +7743,7 @@ let private testAspectRatioMaxHeightThroughDisplayContents () =
         let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n"))
         let ctx = Browser.Units.Context.defaults
         let stats = Browser.IncrementalLayout.createStats()
-        let (box, _, _, _) = Browser.IncrementalLayout.layoutRootOptimized root 800.0 600.0 sheet ctx Map.empty stats
+        let (box, _, _, _) = Browser.IncrementalLayout.layoutRootOptimized root 800.0 600.0 sheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats
         let rec findId id (b: Browser.IncrementalLayout.MLayoutBox) =
             if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (findId id)
         let target = findId "target" box
@@ -7898,7 +7898,7 @@ let private layoutWithUaSheet (html: string) (width: float) =
     let stats = Browser.IncrementalLayout.createStats()
     let (box, _) =
         Browser.IncrementalLayout.layoutIncremental
-            root width Map.empty sheet Browser.Units.Context.defaults Map.empty stats None
+            root width Map.empty sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats None
             (Some (Browser.Cascade.indexStylesheet sheet)) (Some (Browser.Cascade.createStyleCache ())) [] [] [] []
     box
 
@@ -7956,7 +7956,7 @@ let private testRootFontAndColorReachBody () =
             let stats = Browser.IncrementalLayout.createStats()
             let (box, _) =
                 Browser.IncrementalLayout.layoutIncremental
-                    root 800.0 Map.empty sheet Browser.Units.Context.defaults Map.empty stats None
+                    root 800.0 Map.empty sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats None
                     (Some (Browser.Cascade.indexStylesheet sheet)) (Some (Browser.Cascade.createStyleCache ())) [] [] [] []
             box
         let rec find (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
@@ -10000,7 +10000,7 @@ let private paintOpsFor (html: string) (width: float) =
         Browser.EngineResources.renderSettled (fun () ->
             let (layoutBox, _) =
                 Browser.IncrementalLayout.layoutIncremental
-                    mutableRoot width Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
+                    mutableRoot width Map.empty stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
             Browser.Paint.paint layoutBox, layoutBox)
     (ops, layoutBox, mutableRoot)
 
@@ -10469,7 +10469,7 @@ let private testStickyElementScrollContainerInsets () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
         let rec findById id (box: Browser.IncrementalLayout.MLayoutBox) =
             if Map.tryFind "id" box.attrs = Some id then Some box
             else box.children |> List.tryPick (findById id)
@@ -10522,7 +10522,7 @@ let private testStickyElementScrollContainerContainingBlockClamp () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
         let rec findById id (box: Browser.IncrementalLayout.MLayoutBox) =
             if Map.tryFind "id" box.attrs = Some id then Some box
             else box.children |> List.tryPick (findById id)
@@ -10579,7 +10579,7 @@ let private testScrolledRootOverflowAndVideoPosition () =
         let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory ()) dom
         let sheet = Browser.ResourceStore.extractStyleText dom |> String.concat "\n" |> Browser.CssParser.parse
         let stats = Browser.IncrementalLayout.createStats ()
-        let layout, _ = Browser.IncrementalLayout.layoutRoot root 80.0 64.0 sheet Browser.Units.Context.defaults Map.empty stats
+        let layout, _ = Browser.IncrementalLayout.layoutRoot root 80.0 64.0 sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats
         let rec findVideo (b: Browser.IncrementalLayout.MLayoutBox) =
             if b.tag = "video" then Some b.nodeId else b.children |> List.tryPick findVideo
         match findVideo layout with
@@ -11548,7 +11548,7 @@ let private testAnimStyleOverridesAffectsLayout () =
         let ctx = Browser.Units.Context.defaults
         let stats = Browser.IncrementalLayout.createStats()
         // First layout without overrides
-        let (box1, _) = Browser.IncrementalLayout.layoutRoot mutableRoot 600.0 400.0 stylesheet ctx Map.empty stats
+        let (box1, _) = Browser.IncrementalLayout.layoutRoot mutableRoot 600.0 400.0 stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats
         // Find the .box div
         let rec findDiv (b: Browser.IncrementalLayout.MLayoutBox) =
             if b.tag = "div" && abs(b.width - 100.0) < 1.0 then Some b
@@ -11570,7 +11570,7 @@ let private testAnimStyleOverridesAffectsLayout () =
             for c in n.children do markDirty c
         markDirty mutableRoot
         let stats2 = Browser.IncrementalLayout.createStats()
-        let (box2, _) = Browser.IncrementalLayout.layoutRoot mutableRoot 600.0 400.0 stylesheet ctx Map.empty stats2
+        let (box2, _) = Browser.IncrementalLayout.layoutRoot mutableRoot 600.0 400.0 stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats2
         let rec findById (nid: int) (b: Browser.IncrementalLayout.MLayoutBox) =
             if b.nodeId = nid then Some b
             else b.children |> List.tryPick (findById nid)
@@ -11597,7 +11597,7 @@ let private testAbsoluteBodyPercentHeightUsesViewport () =
         let stylesheet = Browser.CssParser.parse styleCss
         let ctx = Browser.Units.Context.defaults
         let stats = Browser.IncrementalLayout.createStats()
-        let (box, _) = Browser.IncrementalLayout.layoutRoot mutableRoot 640.0 360.0 stylesheet ctx Map.empty stats
+        let (box, _) = Browser.IncrementalLayout.layoutRoot mutableRoot 640.0 360.0 stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats
         let rec findPlayer (b: Browser.IncrementalLayout.MLayoutBox) =
             if b.attrs.TryFind "id" = Some "player" then Some b
             else b.children |> List.tryPick findPlayer
@@ -11622,7 +11622,7 @@ let private testQuirksBodyPercentHeightUsesViewport () =
             let stylesheet = Browser.CssParser.parse styleCss
             let ctx = { Browser.Units.Context.defaults with QuirksMode = quirksMode }
             let stats = Browser.IncrementalLayout.createStats()
-            let (box, _) = Browser.IncrementalLayout.layoutRoot mutableRoot 640.0 360.0 stylesheet ctx Map.empty stats
+            let (box, _) = Browser.IncrementalLayout.layoutRoot mutableRoot 640.0 360.0 stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats
             let rec findPlayer (b: Browser.IncrementalLayout.MLayoutBox) =
                 if b.attrs.TryFind "id" = Some "player" then Some b
                 else b.children |> List.tryPick findPlayer
@@ -11654,7 +11654,7 @@ let private testAbsposChildInPaddingRatioContainerGetsHeight () =
         let stylesheet = Browser.CssParser.parse ""
         let ctx = { Browser.Units.Context.defaults with QuirksMode = quirksMode }
         let stats = Browser.IncrementalLayout.createStats()
-        let (box, _) = Browser.IncrementalLayout.layoutRoot mutableRoot 390.0 844.0 stylesheet ctx Map.empty stats
+        let (box, _) = Browser.IncrementalLayout.layoutRoot mutableRoot 390.0 844.0 stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats
         let rec findInner (b: Browser.IncrementalLayout.MLayoutBox) =
             if b.attrs.TryFind "id" = Some "inner" then Some b
             else b.children |> List.tryPick findInner
@@ -12088,7 +12088,7 @@ let private testBatch23VisualAndCssParity () =
         let css1 = Browser.CssParser.parse """.dusk .dusk\:bg-gray-700, :is(.dusk .dusk\:text-gray-100) { color: rgb(233, 234, 237); background-color: rgb(35, 36, 40); }"""
         let dom1 = Browser.HtmlParser.parse """<html><body class="dusk"><div id="target" class="dusk:text-gray-100">hi</div></body></html>"""
         let root1 = Browser.MutableDom.fromDomNode factory dom1
-        let box1, _ = Browser.IncrementalLayout.layoutRoot root1 400.0 200.0 css1 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box1, _ = Browser.IncrementalLayout.layoutRoot root1 400.0 200.0 css1 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let isEscapedOk =
             match findById "target" box1 with
             | Some b -> b.style.BackgroundColor = Some { R = 35uy; G = 36uy; B = 40uy; A = 255uy } && b.style.Color = { R = 233uy; G = 234uy; B = 237uy; A = 255uy }
@@ -12103,7 +12103,7 @@ let private testBatch23VisualAndCssParity () =
         """
         let dom2 = Browser.HtmlParser.parse """<html><body style="margin:0"><div id="g"><div id="a"><div style="width:180px;height:10px"></div></div><div id="b"><div style="width:80px;height:10px"></div></div><div id="c"><div style="width:80px;height:10px"></div></div></div></body></html>"""
         let root2 = Browser.MutableDom.fromDomNode factory dom2
-        let box2, _ = Browser.IncrementalLayout.layoutRoot root2 400.0 200.0 css2 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box2, _ = Browser.IncrementalLayout.layoutRoot root2 400.0 200.0 css2 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let spanGridOk =
             match findById "a" box2, findById "b" box2, findById "c" box2 with
             | Some a, Some b, Some c -> a.width >= 180.0 && b.width <= 120.0 && c.width <= 120.0
@@ -12113,7 +12113,7 @@ let private testBatch23VisualAndCssParity () =
         let css3 = Browser.CssParser.parse """#q { width: 200px; height: 40px; border: none; background-color: #0000; padding-inline-start: 48px; }"""
         let dom3 = Browser.HtmlParser.parse """<html><body style="margin:0"><input id="q" type="search" placeholder="Search"></body></html>"""
         let root3 = Browser.MutableDom.fromDomNode factory dom3
-        let box3, _ = Browser.IncrementalLayout.layoutRoot root3 400.0 200.0 css3 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box3, _ = Browser.IncrementalLayout.layoutRoot root3 400.0 200.0 css3 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let inputOk =
             match findById "q" box3 with
             | Some q ->
@@ -12138,7 +12138,7 @@ let private testBatch23VisualAndCssParity () =
         let css5 = Browser.CssParser.parse """#nav { display: flex; flex-wrap: nowrap; align-items: center; height: 40px; } #logo { width: 50px; height: 65px; }"""
         let dom5 = Browser.HtmlParser.parse """<html><body style="margin:0"><div id="nav"><div id="logo"></div></div></body></html>"""
         let root5 = Browser.MutableDom.fromDomNode factory dom5
-        let box5, _ = Browser.IncrementalLayout.layoutRoot root5 400.0 200.0 css5 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box5, _ = Browser.IncrementalLayout.layoutRoot root5 400.0 200.0 css5 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let flexSingleLineOk =
             match findById "logo" box5 with
             | Some l -> abs (l.y - (-12.5)) < 0.5
@@ -12162,7 +12162,7 @@ let private testBatch23VisualAndCssParity () =
         """
         let dom7 = Browser.HtmlParser.parse """<html><body><div id="b">x</div><a id="lnk">click</a></body></html>"""
         let root7 = Browser.MutableDom.fromDomNode factory dom7
-        let box7, _ = Browser.IncrementalLayout.layoutRoot root7 400.0 200.0 css7 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box7, _ = Browser.IncrementalLayout.layoutRoot root7 400.0 200.0 css7 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let logicalBorderOk =
             match findById "b" box7 with
             | Some b -> b.style.BoxModel.Border.Left.Width = 2.0 && b.style.BoxModel.Border.Top.Width = 3.0
@@ -12178,7 +12178,7 @@ let private testBatch23VisualAndCssParity () =
         // 9. <video> fallback children suppressed in layout
         let dom9 = Browser.HtmlParser.parse """<html><body><video id="v">fallback text<track kind="captions" default></video></body></html>"""
         let root9 = Browser.MutableDom.fromDomNode factory dom9
-        let box9, _ = Browser.IncrementalLayout.layoutRoot root9 400.0 200.0 (Browser.CssParser.parse "") Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box9, _ = Browser.IncrementalLayout.layoutRoot root9 400.0 200.0 (Browser.CssParser.parse "") Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let videoNoFallbackOk =
             match findById "v" box9 with
             | Some v -> v.children.IsEmpty
@@ -12206,7 +12206,7 @@ let private testBatch24VisualAndCssParity () =
         match findNodeById "p2" root1 with
         | Some n -> Browser.MutableDom.setAttribute n " popover-open" ""
         | None -> ()
-        let box1, _ = Browser.IncrementalLayout.layoutRoot root1 400.0 200.0 css1 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box1, _ = Browser.IncrementalLayout.layoutRoot root1 400.0 200.0 css1 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let popoverOk =
             (match findById "p1" box1 with Some b -> b.style.Display = Browser.Style.DisplayNone | None -> true)
             && (match findById "p2" box1 with Some b -> b.style.Display = Browser.Style.Block | None -> false)
@@ -12223,7 +12223,7 @@ let private testBatch24VisualAndCssParity () =
         """
         let dom2 = Browser.HtmlParser.parse """<html><body><div id="t"></div><div id="parent"><div id="cc">x</div><div id="sm">s</div><div id="lg">l</div></div></body></html>"""
         let root2 = Browser.MutableDom.fromDomNode factory dom2
-        let box2, _ = Browser.IncrementalLayout.layoutRoot root2 400.0 200.0 css2 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box2, _ = Browser.IncrementalLayout.layoutRoot root2 400.0 200.0 css2 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let transformOk =
             match findById "t" box2 with
             | Some t ->
@@ -12248,7 +12248,7 @@ let private testBatch24VisualAndCssParity () =
         """
         let dom3 = Browser.HtmlParser.parse """<html><body style="margin:0"><div id="col"><div id="child"><div id="half"></div></div></div></body></html>"""
         let root3 = Browser.MutableDom.fromDomNode factory dom3
-        let box3, _ = Browser.IncrementalLayout.layoutRoot root3 400.0 200.0 css3 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box3, _ = Browser.IncrementalLayout.layoutRoot root3 400.0 200.0 css3 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let colFlexOk =
             match findById "half" box3 with
             | Some h -> abs (h.width - 150.0) < 0.5
@@ -12265,7 +12265,7 @@ let private testBatch24VisualAndCssParity () =
                 let css4 = Browser.CssParser.parse """#wrap { width: 60px; }"""
                 let dom4 = Browser.HtmlParser.parse """<html><body style="margin:0"><div id="wrap"><img id="vb" src="https://example.invalid/vb.svg"><img id="ex" src="https://example.invalid/ex.svg"></div></body></html>"""
                 let root4 = Browser.MutableDom.fromDomNode factory dom4
-                let box4, _ = Browser.IncrementalLayout.layoutRoot root4 400.0 200.0 css4 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+                let box4, _ = Browser.IncrementalLayout.layoutRoot root4 400.0 200.0 css4 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
                 match findById "vb" box4, findById "ex" box4 with
                 | Some vb, Some ex ->
                     abs (vb.width - 60.0) < 0.5 && abs (vb.height - 30.0) < 0.5
@@ -12296,7 +12296,7 @@ let private testBatch25VisualAndCssParity () =
         """
         let dom1 = Browser.HtmlParser.parse """<html><body><div id="hdr">H</div><div id="content"><div id="map"></div></div></body></html>"""
         let root1 = Browser.MutableDom.fromDomNode factory dom1
-        let box1, _ = Browser.IncrementalLayout.layoutRoot root1 1280.0 720.0 css1 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box1, _ = Browser.IncrementalLayout.layoutRoot root1 1280.0 720.0 css1 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let flexMapOk =
             match findById "content" box1, findById "map" box1 with
             | Some c, Some m -> abs (c.height - 665.0) < 1.0 && abs (m.height - 665.0) < 1.0
@@ -12311,7 +12311,7 @@ let private testBatch25VisualAndCssParity () =
         """
         let dom2 = Browser.HtmlParser.parse """<html><body style="margin:0"><div id="bar"><a id="b1" class="btn"><span class="lbl">web</span></a><a id="b2" class="btn"><span class="lbl">texts</span></a></div></body></html>"""
         let root2 = Browser.MutableDom.fromDomNode factory dom2
-        let box2, _ = Browser.IncrementalLayout.layoutRoot root2 800.0 200.0 css2 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box2, _ = Browser.IncrementalLayout.layoutRoot root2 800.0 200.0 css2 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let baselineOk =
             match findById "b1" box2, findById "b2" box2 with
             | Some b1, Some b2 -> abs (b1.y - b2.y) < 1.0
@@ -12329,7 +12329,7 @@ let private testBatch25VisualAndCssParity () =
         """
         let dom3 = Browser.HtmlParser.parse """<html><body><span id="grad">Bluesky</span></body></html>"""
         let root3 = Browser.MutableDom.fromDomNode factory dom3
-        let box3, _ = Browser.IncrementalLayout.layoutRoot root3 400.0 200.0 css3 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box3, _ = Browser.IncrementalLayout.layoutRoot root3 400.0 200.0 css3 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let clipTextOk =
             match findById "grad" box3 with
             | Some g ->
@@ -12364,7 +12364,7 @@ let private testBatch26VisualAndCssParity () =
         """
         let dom1 = Browser.HtmlParser.parse """<html><body style="margin:0"><div class="skip-links"><span id="skip">Skip</span></div><div id="nav" class="nav" style="height:20px"><div>A</div></div><div class="avatars"><div id="a1" class="avatar"></div><div id="a2" class="avatar"></div></div><button id="search" style="padding:0;border:0"></button></body></html>"""
         let root1 = Browser.MutableDom.fromDomNode factory dom1
-        let box1, _ = Browser.IncrementalLayout.layoutRoot root1 400.0 200.0 css1 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box1, _ = Browser.IncrementalLayout.layoutRoot root1 400.0 200.0 css1 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let ie7Ok =
             match findById "skip" box1 with
             | Some sk -> sk.style.Position = Browser.Style.Absolute && abs (sk.x - (-10000.0)) < 1.0
@@ -12397,7 +12397,7 @@ let private testBatch26VisualAndCssParity () =
         """
         let dom2 = Browser.HtmlParser.parse """<html><body style="margin:0"><div id="outer"><div id="cont"><div id="rail"><div class="card">1</div><div class="card">2</div><div class="card">3</div><div class="card">4</div></div></div></div></body></html>"""
         let root2 = Browser.MutableDom.fromDomNode factory dom2
-        let box2, _ = Browser.IncrementalLayout.layoutRoot root2 390.0 200.0 css2 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box2, _ = Browser.IncrementalLayout.layoutRoot root2 390.0 200.0 css2 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let containOk =
             match findById "outer" box2, findById "cont" box2 with
             | Some o, Some c -> abs (o.width - 390.0) < 1.0 && abs (c.width - 390.0) < 1.0
@@ -12413,7 +12413,7 @@ let private testBatch26VisualAndCssParity () =
         """
         let dom3 = Browser.HtmlParser.parse """<html><body style="margin:0"><div id="blob"></div><div id="pblob"></div></body></html>"""
         let root3 = Browser.MutableDom.fromDomNode factory dom3
-        let box3, _ = Browser.IncrementalLayout.layoutRoot root3 200.0 200.0 css3 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box3, _ = Browser.IncrementalLayout.layoutRoot root3 200.0 200.0 css3 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let hasNonEmptyClipCmd ops =
             Browser.RendererBackend.translate ops
             |> List.exists (function Rbt.Renderer.Cmd.Clip (segs, _, _) -> not segs.IsEmpty | _ -> false)
@@ -12488,7 +12488,7 @@ let private testBatch27VisualAndCssParity () =
         """ paddingRules)
         let dom1 = Browser.HtmlParser.parse """<html><body><div id="ly" class="ly">L</div><div id="ord">O</div><h1 id="prop">P</h1><div id="nav"></div><div id="msk"></div></body></html>"""
         let root1 = Browser.MutableDom.fromDomNode factory dom1
-        let box1, _ = Browser.IncrementalLayout.layoutRoot root1 800.0 600.0 css1 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let box1, _ = Browser.IncrementalLayout.layoutRoot root1 800.0 600.0 css1 Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let layerOk =
             match findById "ly" box1 with
             | Some b -> b.style.Color = Browser.DrawOp.Color.rgb 0uy 128uy 0uy
@@ -12550,7 +12550,7 @@ let private testBatch27VisualAndCssParity () =
         """
         let domSvg = Browser.HtmlParser.parse """<html><body><svg width="20" height="20"><defs><symbol id="ic" viewBox="0 0 10 10"><path d="M0 0h10v10z" fill="currentColor"/></symbol></defs><use href="#ic" color="rgb(255, 255, 255)" width="10" height="10"/></svg><div id="tall"></div></body></html>"""
         let rootSvg = Browser.MutableDom.fromDomNode factory domSvg
-        let boxSvg, _ = Browser.IncrementalLayout.layoutRoot rootSvg 200.0 150.0 cssSvg Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let boxSvg, _ = Browser.IncrementalLayout.layoutRoot rootSvg 200.0 150.0 cssSvg Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let opsSvg = Browser.Paint.paintBox 0.0 0.0 boxSvg
         let svgUseColorOk =
             opsSvg |> List.exists (function Browser.DrawOp.SetFillColor c -> c.R = 255uy && c.G = 255uy && c.B = 255uy | _ -> false)
@@ -12588,7 +12588,7 @@ let private testBatch28LayoutAndAnimParity () =
             <div style="clear:both"></div>
             <div id="stf"><div id="fc"></div></div>
         </body></html>"""
-        let boxFloat, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory domFloat) 400.0 300.0 cssFloat Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let boxFloat, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory domFloat) 400.0 300.0 cssFloat Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let floatConstraintOk =
             match findById "fltChild" boxFloat with
             | Some b -> abs (b.width - 100.0) < 0.5
@@ -12620,7 +12620,7 @@ let private testBatch28LayoutAndAnimParity () =
                 <div style="grid-column:2;grid-row:1 / span 2;height:100px"></div>
             </div>
         </body></html>"""
-        let boxGrid, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory domGrid) 400.0 300.0 cssGrid Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let boxGrid, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory domGrid) 400.0 300.0 cssGrid Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let gridSpanOk =
             match findById "g1r2" boxGrid, findById "g2r2" boxGrid with
             | Some r1, Some r2 -> abs (r1.y - 20.0) < 0.5 && abs (r2.y - 50.0) < 0.5
@@ -12635,7 +12635,7 @@ let private testBatch28LayoutAndAnimParity () =
             #fix { height: 30px; flex-shrink: 0; }
         """
         let domFlex = Browser.HtmlParser.parse """<html><body><div id="col"><div id="fill"><div id="inner"></div></div><div id="fix"></div></div></body></html>"""
-        let boxFlex, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory domFlex) 400.0 300.0 cssFlex Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let boxFlex, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory domFlex) 400.0 300.0 cssFlex Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let flexShrinkOk =
             match findById "fill" boxFlex with
             | Some b -> abs (b.height - 30.0) < 0.5
@@ -12643,7 +12643,7 @@ let private testBatch28LayoutAndAnimParity () =
 
         // 4. Hidden SVG sprite (<svg style="display:none"><symbol>...) rendered via <use>
         let domSym = Browser.HtmlParser.parse """<html><body style="margin:0"><svg style="display:none"><symbol id="b28s" viewBox="0 0 10 10"><rect width="10" height="10" fill="rgb(255, 0, 0)"/></symbol></svg><svg id="vis" width="20" height="20"><use href="#b28s" width="20" height="20"/></svg></body></html>"""
-        let boxSym, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory domSym) 200.0 200.0 [] Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let boxSym, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory domSym) 200.0 200.0 [] Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let opsSym = Browser.Paint.paintBox 0.0 0.0 boxSym
         let hiddenSvgOk =
             opsSym |> List.exists (function Browser.DrawOp.SetFillColor c -> c.R = 255uy && c.G = 0uy && c.B = 0uy | _ -> false)
@@ -12680,7 +12680,7 @@ let private testBatch29VisualAndLayoutParity () =
         let layoutHtml cssText htmlText =
             let css = Browser.CssParser.parse cssText
             let dom = Browser.HtmlParser.parse htmlText
-            let box, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory dom) 400.0 300.0 css Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+            let box, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory dom) 400.0 300.0 css Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             box
 
         // 1. Flex row width: clamp(...) and calc(...)
@@ -12772,7 +12772,7 @@ let private testBatch30CompatParity () =
             let css = Browser.CssParser.parse cssText
             let dom = Browser.HtmlParser.parse htmlText
             let ctx = { Browser.Units.Context.defaults with ViewportWidth = vw; ViewportHeight = vh }
-            let box, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory dom) vw vh css ctx Map.empty (Browser.IncrementalLayout.createStats())
+            let box, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory dom) vw vh css ctx (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             box
 
         // 1. text-transform: uppercase widens min-content nowrap flex item
@@ -12806,7 +12806,7 @@ let private testBatch30CompatParity () =
             #gc { grid-area: b; }
         """
         let domGrid = Browser.HtmlParser.parse """<html><body><div id="gnum"><div id="ga">A</div><div id="gb">B</div></div><div id="gnamed"><div id="gc">C</div></div></body></html>"""
-        let boxGrid, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory domGrid) 400.0 300.0 cssGrid Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let boxGrid, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory domGrid) 400.0 300.0 cssGrid Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let gridDiag, gridAreaOk =
             match findById "ga" boxGrid, findById "gb" boxGrid, findById "gc" boxGrid with
             | Some a, Some b, Some c ->
@@ -12849,7 +12849,7 @@ let private testBatch31CompatParity () =
             let css = Browser.CssParser.parse cssText
             let dom = Browser.HtmlParser.parse htmlText
             let ctx = { Browser.Units.Context.defaults with ViewportWidth = vw; ViewportHeight = vh }
-            let box, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory dom) vw vh css ctx Map.empty (Browser.IncrementalLayout.createStats())
+            let box, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory dom) vw vh css ctx (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             box
 
         // 1. Grid span crossing 1fr outer gutters and bounded inner tracks stays within 390px viewport
@@ -12995,7 +12995,7 @@ let private testBatch32CompatParity () =
             let css = Browser.CssParser.parse cssText
             let dom = Browser.HtmlParser.parse htmlText
             let ctx = { Browser.Units.Context.defaults with ViewportWidth = vw; ViewportHeight = vh }
-            let box, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory dom) vw vh css ctx Map.empty (Browser.IncrementalLayout.createStats())
+            let box, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory dom) vw vh css ctx (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             box
 
         // 1. Grid order:-1 places <time> before earlier DOM sibling in placement (subgrid/auto)
@@ -13086,7 +13086,7 @@ let private testBatch33CompatParity () =
             let css = Browser.CssParser.parse cssText
             let dom = Browser.HtmlParser.parse htmlText
             let ctx = { Browser.Units.Context.defaults with ViewportWidth = vw; ViewportHeight = vh }
-            let box, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory dom) vw vh css ctx Map.empty (Browser.IncrementalLayout.createStats())
+            let box, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory dom) vw vh css ctx (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             box
 
         // 1. VmDocument OverlayScrollbars preserves full 390px viewport width while classic reserves 15px
@@ -13199,7 +13199,7 @@ let private testBatch34CompatParity () =
                 (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
                 1280.0 720.0 sheet
                 { Browser.Units.Context.defaults with ViewportWidth = 1280.0; ViewportHeight = 720.0 }
-                Map.empty (Browser.IncrementalLayout.createStats())
+                (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             |> fst
         let css1 = """
             body { margin: 0; font-size: 14px; line-height: 20px; }
@@ -13293,7 +13293,7 @@ let private testBatch35CompatParity () =
                 (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
                 1280.0 720.0 sheet
                 { Browser.Units.Context.defaults with ViewportWidth = 1280.0; ViewportHeight = 720.0 }
-                Map.empty (Browser.IncrementalLayout.createStats())
+                (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             |> fst
 
         let css1 = """
@@ -13459,7 +13459,7 @@ let private testBatch36CompatParity () =
                 (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
                 1280.0 720.0 sheet
                 { Browser.Units.Context.defaults with ViewportWidth = 1280.0; ViewportHeight = 720.0 }
-                Map.empty (Browser.IncrementalLayout.createStats())
+                (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             |> fst
 
         // 1. Continuous link underlines across inter-word spaces (and NOT across separate <a> elements)
@@ -13609,7 +13609,7 @@ let private testBatch37CompatParity () =
                 (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
                 1280.0 720.0 sheet
                 { Browser.Units.Context.defaults with ViewportWidth = 1280.0; ViewportHeight = 720.0 }
-                Map.empty (Browser.IncrementalLayout.createStats())
+                (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             |> fst
 
         // 1. SVG <rect fill="url(#p)"> + repeated mask-image past tile 64 (200x40 / 10x10 = 80 tiles)
@@ -13732,7 +13732,7 @@ let private testBatch38CompatParity () =
                 (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
                 vpW 720.0 sheet
                 { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = 720.0 }
-                Map.empty (Browser.IncrementalLayout.createStats())
+                (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             |> fst
 
         // 1. Float drop preserves margin-top (weather.gov .cms-content / .USMap)
@@ -13827,7 +13827,7 @@ let private testBatch39CompatParity () =
                     (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
                     vpW vpH sheet
                     { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                    Map.empty (Browser.IncrementalLayout.createStats())
+                    (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             b
 
         // 1. :nth-child(1 of .card--event) + strict An+B (w3c.org header spacing)
@@ -13860,7 +13860,7 @@ let private testBatch39CompatParity () =
         let boxVis =
             Browser.IncrementalLayout.layoutRoot domVis 200.0 100.0 sheetVis
                 { Browser.Units.Context.defaults with ViewportWidth = 200.0; ViewportHeight = 100.0 }
-                Map.empty (Browser.IncrementalLayout.createStats()) |> fst
+                (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats()) |> fst
         let hostNode = Browser.MutableDom.getElementById domVis "host39" |> Option.get
         let hostBox = findById "host39" boxVis |> Option.get
         Browser.Paint.setStyleOverrides (Map.add hostNode.id { hostBox.style with Visibility = Some Browser.Style.VisibilityVisible } Map.empty)
@@ -13932,7 +13932,7 @@ let private testBatch40CompatParity () =
                     (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
                     vpW vpH sheet
                     { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                    Map.empty (Browser.IncrementalLayout.createStats())
+                    (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             b
 
         // 1. Mask shorthand center/contain on ::before + no ::after on <svg> (usa/390, techcrunch/390)
@@ -14027,7 +14027,7 @@ let testBatch41CompatParity () =
                     (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
                     vpW vpH sheet
                     { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                    Map.empty (Browser.IncrementalLayout.createStats())
+                    (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             b
 
         // 1. 41A: Grandchild abspos inset:0 inside relative + padding-top ratio + non-replaced aspect-ratio width + auto <ratio>
@@ -14129,7 +14129,7 @@ let testBatch42CompatParity () =
                     (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
                     vpW vpH sheet
                     { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                    Map.empty (Browser.IncrementalLayout.createStats())
+                    (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             b
 
         // 1. 42A+42B+42C+42D: overflow-wrap, stackingPlan z-index:auto lift, @page counter(page), font: 900
@@ -14223,7 +14223,7 @@ let testBatch43CompatParity () =
                     (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
                     vpW vpH sheet
                     { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                    Map.empty (Browser.IncrementalLayout.createStats())
+                    (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             b
 
         // 1. OWID 14-col bounded grid + nested overflow-x:auto
@@ -14277,7 +14277,7 @@ let testBatch43CompatParity () =
         let ctBox =
             Browser.IncrementalLayout.layoutRoot
                 (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse "<html><body><div id='ct43' class='c' style='width:200px;height:100px'>X</div></body></html>"))
-                800.0 600.0 ctRange { Browser.Units.Context.defaults with ViewportWidth = 800.0; ViewportHeight = 600.0 } Map.empty (Browser.IncrementalLayout.createStats())
+                800.0 600.0 ctRange { Browser.Units.Context.defaults with ViewportWidth = 800.0; ViewportHeight = 600.0 } (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             |> fst
         let ctOk =
             match (findById "ct43" ctBox |> Option.get).style.Animation with
@@ -14301,7 +14301,7 @@ let testBatch44CompatParity () =
                     (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
                     vpW vpH sheet
                     { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                    Map.empty (Browser.IncrementalLayout.createStats())
+                    (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             b
 
         // 1. @supports Tailwind v4 + clip-path + translate calc(%) + relative colors
@@ -14354,7 +14354,7 @@ let testBatch45CompatParity () =
                     (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
                     vpW vpH sheet
                     { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                    Map.empty (Browser.IncrementalLayout.createStats())
+                    (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             b
 
         // 1. stackingPlanWithOverrides fences animated Opacity/Transform
@@ -14417,7 +14417,7 @@ let testBatch46CompatParity () =
                     (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
                     vpW vpH sheet
                     { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                    Map.empty (Browser.IncrementalLayout.createStats())
+                    (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             b
 
         // 1. [hidden="until-found"] + content-visibility:hidden + [popover]:not(:popover-open)
@@ -14438,7 +14438,7 @@ let testBatch46CompatParity () =
         let (box46, _, _, _) =
             Browser.IncrementalLayout.layoutRootOptimized dom46 400.0 200.0 sheet46
                 { Browser.Units.Context.defaults with ViewportWidth = 400.0; ViewportHeight = 200.0 }
-                Map.empty (Browser.IncrementalLayout.createStats())
+                (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let uf46 = findById "uf46" box46 |> Option.get
         let cvh46 = findById "cvh46" box46 |> Option.get
         let ufOk =
@@ -14478,7 +14478,7 @@ let testBatch47CompatParity () =
                     (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
                     vpW vpH sheet
                     { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                    Map.empty (Browser.IncrementalLayout.createStats())
+                    (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             b
 
         // 1. :has(span a) scopes descendants strictly inside subject element
@@ -14533,7 +14533,7 @@ let testBatch48CompatParity () =
                     (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
                     vpW vpH sheet
                     { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                    Map.empty (Browser.IncrementalLayout.createStats())
+                    (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
             b
 
         // 1. CSS nesting (>, [attr="val"], :not(.x))
@@ -14661,7 +14661,7 @@ let testBatch50BrowserSpeedAndCompat () =
             Browser.IncrementalLayout.layoutRootOptimized
                 parsed 300.0 200.0 uaSheet
                 { Browser.Units.Context.defaults with ViewportWidth = 300.0; ViewportHeight = 200.0 }
-                Map.empty (Browser.IncrementalLayout.createStats())
+                (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats())
         let boxes = Browser.VmDocument.resizeBoxes doc rootBox (Set.ofList [ outer.id; inner.id ])
         let outerBox = Map.find outer.id boxes
         let innerBox = Map.find inner.id boxes
@@ -14872,7 +14872,7 @@ let testBatch60WebFontAndOverflowWrap () =
                 let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory ()) dom
                 let ctx = { Browser.Units.Context.defaults with ViewportWidth = 400.0; ViewportHeight = 200.0 }
                 let (box, _, _, _) =
-                    Browser.IncrementalLayout.layoutRootOptimized root 400.0 200.0 sheet ctx Map.empty (Browser.IncrementalLayout.createStats ())
+                    Browser.IncrementalLayout.layoutRootOptimized root 400.0 200.0 sheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) (Browser.IncrementalLayout.createStats ())
                 let rec findId id (b: Browser.IncrementalLayout.MLayoutBox) =
                     if b.attrs |> Map.tryFind "id" = Some id then Some b
                     else b.children |> List.tryPick (findId id)
@@ -14970,7 +14970,7 @@ let private testBatch66LayoutOptParity () =
             let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + css)
             let ctx = { Browser.Units.Context.defaults with ViewportWidth = viewportW; ViewportHeight = 600.0 }
             let stats = Browser.IncrementalLayout.createStats ()
-            let (box, _, _, _) = Browser.IncrementalLayout.layoutRootOptimized root viewportW 600.0 sheet ctx Map.empty stats
+            let (box, _, _, _) = Browser.IncrementalLayout.layoutRootOptimized root viewportW 600.0 sheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats
             box, stats
 
         let rec findId (id: string) (b: Browser.IncrementalLayout.MLayoutBox) =
@@ -15208,7 +15208,7 @@ let private testBatch69SelectiveInvalidation () =
                     else b.children |> List.tryPick findBox
                 findBox layoutAfter
             let autoSettledSameChanges = Browser.VmDocument.imageSettlementChangesLayout doc (Some autoPaths) bitmap
-            let cacheCountBefore = Map.count doc.Cache
+            let cacheCountBefore = doc.Cache.Entries.Count
             let cascadeCountBefore =
                 match doc.CachedCascades with
                 | Some (_, _, _, _, _, m) -> m.Count
@@ -15219,7 +15219,7 @@ let private testBatch69SelectiveInvalidation () =
                 | Some (_, _, _, _, _, m) -> m.Count
                 | None -> 0
             let cascadesKept = cascadeCountAfter = cascadeCountBefore && cascadeCountBefore > 0
-            let cacheKept = Map.count doc.Cache = cacheCountBefore && cacheCountBefore > 0
+            let cacheKept = doc.Cache.Entries.Count = cacheCountBefore && cacheCountBefore > 0
             let layoutCleared = doc.Layout.IsNone && doc.StyleCache.IsNone
             let passed =
                 not sizedChanges

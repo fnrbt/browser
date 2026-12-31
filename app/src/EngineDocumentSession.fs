@@ -22,13 +22,14 @@ let private attribute (call: App.EngineProcessSupervisor.CallTiming) (timing: P.
     acc.Interval("parent.decode-snapshot", call.Resumed, decoded)
     acc.Interval("parent.decode-result", decoded, finished)
 
-type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.EngineNativeBroker.Session, available: Event<unit>) =
+type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.EngineNativeBroker.Session, available: Event<unit>, initialUrl: string) =
     let gate = obj()
     let commands = Queue<App.BrowserDomBridge.VmWindowCommand>()
     let console = Queue<string>()
     let network = Queue<App.BrowserDomBridge.NetworkRecord>()
     let pendingConsole = Queue<string>()
     let pendingNetwork = Queue<App.BrowserDomBridge.NetworkRecord>()
+    let mutable currentUrl = initialUrl
     let mutable refresh: (float * string) option = None
     let mutable wake = -1
     let mutable finiteAnimRemainingMs = 0
@@ -162,6 +163,59 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     member _.RuntimeDiagnosticsAsync() : Task<string list> = task {
         return! call [| 9uy |] (fun result -> P.decodeSlice result.Array result.Offset result.Count P.readStrings)
     }
+    member _.CurrentUrl = lock gate (fun () -> currentUrl)
+    /// Warm same-origin document reset over the existing worker process (OpReset = 15uy).
+    member _.ResetAsync(url: string, html: string, width: float, height: float, scale: float,
+                        ?inputs: App.EngineVmInputs.ReplayInputs, ?navigationType: int) : Task = (task {
+        if Volatile.Read(&closed) <> 0 then raise (ObjectDisposedException("EngineDocumentSession"))
+        if Interlocked.CompareExchange(&busy, 1, 0) <> 0 then invalidOp "Concurrent document calls are not allowed"
+        try
+            try
+                let navType = defaultArg navigationType 0
+                broker.SetDocumentUrl url
+                let request = P.encode (fun w ->
+                    w.Byte (int P.OpReset)
+                    W.writeString w url
+                    W.writeString w html
+                    W.writeFloat w width
+                    W.writeFloat w height
+                    W.writeFloat w scale
+                    w.Byte navType
+                    match inputs with
+                    | None -> W.writeBool w false
+                    | Some clock -> W.writeBool w true; P.writeInt64 w clock.NowMs)
+                let! response = worker.CallAsync(request, CancellationToken.None)
+                let callTiming = worker.LastCall
+                let snapshot = P.decode response P.readSnapshotSlice
+                let decoded = App.EngineAttribution.now ()
+                lastTiming <- snapshot.Timing
+                lock gate (fun () ->
+                    if Volatile.Read(&released) <> 0 || Volatile.Read(&closed) <> 0 then
+                        raise (ObjectDisposedException("EngineDocumentSession"))
+                    lastOps <- []
+                    currentUrl <- url
+                    commands.Clear()
+                    console.Clear()
+                    network.Clear()
+                    pendingConsole.Clear()
+                    pendingNetwork.Clear()
+                    finiteAnimRemainingMs <- 0
+                    if snapshot.Commands.Length > 4096 then invalidOp "Window command queue limit exceeded"
+                    for command in snapshot.Commands do commands.Enqueue command
+                    refresh <- snapshot.Refresh
+                    wake <- snapshot.NextWakeDelayMs
+                    pending <- snapshot.HasPendingWork
+                    stats <- snapshot.Stats
+                    appendDiagnostics snapshot)
+                if snapshot.Result.Count <> 0 then invalidOp "Unexpected document reset result"
+                let finished = App.EngineAttribution.now ()
+                attribute callTiming lastTiming decoded finished
+            with ex ->
+                release ()
+                return raise ex
+        finally
+            Volatile.Write(&busy, 0)
+    } :> Task)
     member _.TakeWindowCommands() = lock gate (fun () ->
         let result = commands |> Seq.toList
         commands.Clear()
@@ -320,7 +374,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
             broker.AttachSharedCanvas(worker.SharedCanvas)
             App.EngineAttribution.parent.Interval(
                 (if spare.IsSome then "parent.worker-start-spare" else "parent.worker-start"), spawn, App.EngineAttribution.now ())
-            let session = new Session(worker, broker, available)
+            let session = new Session(worker, broker, available, url)
             brokerOwned <- false
             try
                 let navType = defaultArg navigationType 0

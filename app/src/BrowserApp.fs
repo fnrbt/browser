@@ -864,6 +864,20 @@ let private resetPagePointer (state: BrowserState) =
     state.RootScrollDrag <- None
     state.HoveredLink.Value <- ""
 
+let private sameOriginResetMode () =
+    match Environment.GetEnvironmentVariable "BROWSER_VM_SAME_ORIGIN_RESET" with
+    | null | "" -> "fallback"
+    | v -> v.Trim().ToLowerInvariant()
+
+let private sameOriginHttp (a: string) (b: string) =
+    match Uri.TryCreate(a, UriKind.Absolute), Uri.TryCreate(b, UriKind.Absolute) with
+    | (true, ua), (true, ub) ->
+        (ua.Scheme = "http" || ua.Scheme = "https")
+        && String.Equals(ua.Scheme, ub.Scheme, StringComparison.OrdinalIgnoreCase)
+        && String.Equals(ua.IdnHost, ub.IdnHost, StringComparison.OrdinalIgnoreCase)
+        && ua.Port = ub.Port
+    | _ -> false
+
 /// The VM owns the live DOM, stylesheet, and layout; the shell keeps only source
 /// bytes, opaque document ownership, and decoded display commands.
 let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (baseUrl: string) (html: string)
@@ -872,11 +886,39 @@ let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (
     if isActiveTab state tab then resetPagePointer state
     tab.VmGeneration <- tab.VmGeneration + 1L
     let generation = tab.VmGeneration
-    // Drop translated image references before releasing their native owner.
+    let width = float state.Width
+    let height = float (vmViewportHeight state)
+    let scale = state.ZoomLevel
+    let inputs = measurementInputs
+    // A launch grant is consumed on the driver thread by the initial navigation.
+    // Script-created tabs and later navigations do not inherit it.
+    let longWasmTest = state.LongWasmTestOnNextDocument
+    let coldWasm = state.ColdWasmOnNextDocument
+    state.ColdWasmOnNextDocument <- None
+    state.LongWasmTestOnNextDocument <- false
+    let resetMode = sameOriginResetMode ()
+    let reusableOwner =
+        match fetch, tab.VmDocument with
+        | None, Some owner when
+            resetMode <> "off"
+            && not longWasmTest
+            && coldWasm.IsNone
+            && inputs.IsNone
+            && (resetMode = "always"
+                || App.EngineProcessSupervisor.isConstrainedMemory ()
+                || not (App.EngineProcessSupervisor.Spare.hasReady ())) ->
+            match owner.Ownership with
+            | App.EngineDocumentCoordinator.Live session
+                when sameOriginHttp session.CurrentUrl baseUrl ->
+                Some owner
+            | _ -> None
+        | _ -> None
+    // Drop translated image references before releasing or resetting their native owner.
     tab.ContentScrollable <- Browser.RendererBackend.emptyScrollableCmds
     tab.ContentCmds <- []
     tab.VmWakeTimer |> Option.iter (fun timer -> timer.Change(Threading.Timeout.Infinite, Threading.Timeout.Infinite) |> ignore)
-    tab.VmDocument |> Option.iter (fun previous -> previous.Dispose())
+    if reusableOwner.IsNone then
+        tab.VmDocument |> Option.iter (fun previous -> previous.Dispose())
     tab.VmConsoleHistory <- []
     tab.VmNetworkHistory <- []
     tab.VmTitle <- ""
@@ -897,43 +939,6 @@ let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (
     tab.PdfFilename <- None
     tab.ContentScrollX.Value <- 0.0
     tab.ContentScrollY.Value <- 0.0
-    let width = float state.Width
-    let height = float (vmViewportHeight state)
-    let scale = state.ZoomLevel
-    let inputs = measurementInputs
-    // A launch grant is consumed on the driver thread by the initial navigation.
-    // Script-created tabs and later navigations do not inherit it.
-    let longWasmTest = state.LongWasmTestOnNextDocument
-    let coldWasm = state.ColdWasmOnNextDocument
-    state.ColdWasmOnNextDocument <- None
-    state.LongWasmTestOnNextDocument <- false
-    let ownerReady = Threading.Tasks.TaskCompletionSource<App.EngineDocumentCoordinator.Coordinator>(
-                        Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
-    let start () = task {
-        let! owner = ownerReady.Task
-        match fetch with
-        | None ->
-            return! App.EngineDocumentSession.Session.StartInTabAsync(Some tab.SessionStorage, baseUrl, html, width, height, scale, ?inputs = inputs, longWasmTest = longWasmTest, ?coldWasm = coldWasm, navigationType = navigationType)
-        | Some (methodName, fetch) ->
-            let startTime = Diagnostics.Stopwatch.GetTimestamp()
-            let! status, bytes, contentType, effectiveUrl = fetch owner.CancellationToken
-            let network =
-                if Browser.UrlService.isHttpUrl effectiveUrl then
-                    let toMs (ticks: int64) = float ticks / float Diagnostics.Stopwatch.Frequency * 1000.0
-                    let entry: BrowserDomBridge.NetworkRecord =
-                        // Worker-side request IDs are positive; zero is the navigation.
-                        { Id = 0; Url = effectiveUrl; Method = methodName; Status = status; BodySize = bytes.Length
-                          StartTime = toMs startTime; EndTime = Some (toMs (Diagnostics.Stopwatch.GetTimestamp())) }
-                    Some entry
-                else None
-            let mutable fetchedHtml = None
-            do! owner.OnDriverAsync(fun () ->
-                fetchedHtml <- vmFetchApplyRef state tab generation network bytes contentType effectiveUrl)
-            match fetchedHtml with
-            | Some source ->
-                return! App.EngineDocumentSession.Session.StartInTabAsync(Some tab.SessionStorage, effectiveUrl, source, width, height, scale, ?inputs = inputs, longWasmTest = longWasmTest, ?coldWasm = coldWasm, navigationType = navigationType)
-            | None -> return raise (OperationCanceledException("Document navigation replaced by a shell document"))
-    }
     let onLive session =
         if tab.VmGeneration = generation then
             tab.VmWakeAt <- Int64.MaxValue
@@ -966,12 +971,73 @@ let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (
             eprintfn "[engine-vm] %s: %s" baseUrl ex.Message
             if Environment.GetEnvironmentVariable("BROWSER_VM_TRACE") = "1" then eprintfn "[engine-vm] %O" ex
             state.WakeDriver()
-    let owner =
-        new App.EngineDocumentCoordinator.Coordinator(start, (fun () -> state.WakeDriver()),
-            onLive, onFailure, (fun () -> state.WakeDriver()))
-    tab.VmDocument <- Some owner
-    ownerReady.SetResult owner
-    state.WakeDriver()
+    let startFreshOwner () =
+        let ownerReady = Threading.Tasks.TaskCompletionSource<App.EngineDocumentCoordinator.Coordinator>(
+                            Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
+        let start () = task {
+            let! owner = ownerReady.Task
+            match fetch with
+            | None ->
+                return! App.EngineDocumentSession.Session.StartInTabAsync(Some tab.SessionStorage, baseUrl, html, width, height, scale, ?inputs = inputs, longWasmTest = longWasmTest, ?coldWasm = coldWasm, navigationType = navigationType)
+            | Some (methodName, fetch) ->
+                let startTime = Diagnostics.Stopwatch.GetTimestamp()
+                let! status, bytes, contentType, effectiveUrl = fetch owner.CancellationToken
+                let network =
+                    if Browser.UrlService.isHttpUrl effectiveUrl then
+                        let toMs (ticks: int64) = float ticks / float Diagnostics.Stopwatch.Frequency * 1000.0
+                        let entry: BrowserDomBridge.NetworkRecord =
+                            // Worker-side request IDs are positive; zero is the navigation.
+                            { Id = 0; Url = effectiveUrl; Method = methodName; Status = status; BodySize = bytes.Length
+                              StartTime = toMs startTime; EndTime = Some (toMs (Diagnostics.Stopwatch.GetTimestamp())) }
+                        Some entry
+                    else None
+                let mutable fetchedHtml = None
+                do! owner.OnDriverAsync(fun () ->
+                    fetchedHtml <- vmFetchApplyRef state tab generation network bytes contentType effectiveUrl)
+                match fetchedHtml with
+                | Some source ->
+                    return! App.EngineDocumentSession.Session.StartInTabAsync(Some tab.SessionStorage, effectiveUrl, source, width, height, scale, ?inputs = inputs, longWasmTest = longWasmTest, ?coldWasm = coldWasm, navigationType = navigationType)
+                | None -> return raise (OperationCanceledException("Document navigation replaced by a shell document"))
+        }
+        let owner =
+            new App.EngineDocumentCoordinator.Coordinator(start, (fun () -> state.WakeDriver()),
+                onLive, onFailure, (fun () -> state.WakeDriver()))
+        tab.VmDocument <- Some owner
+        ownerReady.SetResult owner
+        state.WakeDriver()
+    match reusableOwner with
+    | Some owner ->
+        let resetTask =
+            owner.Enqueue(
+                (fun session -> task {
+                    try
+                        do! session.ResetAsync(baseUrl, html, width, height, scale, navigationType = navigationType)
+                        return Ok ()
+                    with ex ->
+                        return Error ex
+                }),
+                (fun result ->
+                    if tab.VmGeneration = generation then
+                        match result with
+                        | Ok () ->
+                            match owner.Ownership with
+                            | App.EngineDocumentCoordinator.Live session -> onLive session
+                            | _ -> startFreshOwner ()
+                        | Error _ ->
+                            owner.Dispose()
+                            startFreshOwner ()))
+        resetTask.ContinueWith(System.Action<Threading.Tasks.Task<Result<unit, exn>>>(fun t ->
+            if t.IsFaulted then
+                t.Exception |> ignore
+                state.DriverCompletions.Enqueue(fun () ->
+                    if tab.VmGeneration = generation
+                       && (match tab.VmDocument with Some cur -> Object.ReferenceEquals(cur, owner) | None -> false) then
+                        owner.Dispose()
+                        startFreshOwner ())
+                state.WakeDriver()), Threading.Tasks.TaskScheduler.Default) |> ignore
+        state.WakeDriver()
+    | None ->
+        startFreshOwner ()
 
 let private loadDocumentContent state baseUrl html =
     loadDocumentContentWithFetch state (getActiveTab state) baseUrl html 0 None

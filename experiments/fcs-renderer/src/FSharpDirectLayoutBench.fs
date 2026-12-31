@@ -198,7 +198,7 @@ let private layoutDirectBlockRootWithStyleCache useStyleCache viewportWidth view
             Map.empty
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
             None
             (Some indexed)

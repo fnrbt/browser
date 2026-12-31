@@ -19,6 +19,7 @@ module W = Browser.VmWire
 type private Operation =
     | Open of string * string * float * float * float * int * int64 option * bool * (string * string) option
     | OpenEncoded of string * ArraySegment<byte> * byte * float * float * float * int * int64 option * bool * (string * string) option
+    | Reset of string * string * float * float * float * int * int64 option
     | Frame of float * float * float * float * float
     | Close
     | Input of W.InputEvent
@@ -108,6 +109,12 @@ let private parse bytes =
         | 11 -> PumpFrame (W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r)
         | 12 -> Evaluate (W.readString r)
         | 13 -> PumpBurst (W.readInt r, W.readInt r)
+        | 15 (* P.OpReset *) ->
+            let url, html = W.readString r, W.readString r
+            let width, height, scale = W.readFloat r, W.readFloat r, W.readFloat r
+            let navigationType = r.Byte()
+            let clock = if W.readBool r then Some (P.readInt64 r) else None
+            Reset (url, html, width, height, scale, navigationType, clock)
         | _ -> raise (InvalidDataException("Unknown document operation")))
 
 [<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
@@ -366,6 +373,26 @@ let private runLoop (connection: Connection) (_sessionId: Guid) : int =
                             App.EngineAttribution.StartLog.mark "worker" "open-done"
                             document <- Some opened; EmptyResult
                         | Error why -> failwithf "Document open failed: %s" why
+                    | Reset (url, html, width, height, scale, navigationType, clock) ->
+                        if supervisedWasmTest then invalidOp "Cannot reset a supervised Wasm worker"
+                        match document, clock with
+                        | Some current, None ->
+                            match current.ResetAndOpen(url, html, width, height, scale, navigationType) with
+                            | Ok () -> EmptyResult
+                            | Error why ->
+                                current.Dispose()
+                                document <- None
+                                failwithf "Document reset failed: %s" why
+                        | _ ->
+                            document |> Option.iter (fun d -> d.Dispose())
+                            document <- None
+                            native.Services.ResetWorld()
+                            replay <- clock |> Option.map (fun now -> App.EngineVmInputs.ReplayInputs(now, Seq.empty))
+                            match App.EngineVm.Document.TryCreate(url, html, width, height, scale, ?inputs = replay, nativeServices = native.Services, navigationType = navigationType) with
+                            | Ok opened ->
+                                document <- Some opened
+                                EmptyResult
+                            | Error why -> failwithf "Document reset failed: %s" why
                     | Frame (w, h, s, x, y) -> BytesResult ((requireDocument()).TickBytes(w, h, s, x, y))
                     | Input input ->
                         let r = (requireDocument()).Input input

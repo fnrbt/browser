@@ -483,7 +483,45 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     // Display-list image handles resolve in the parent, not in the VM. A frame
     // is immutable and retained by the translated commands after this map changes.
     let videoFrames = Collections.Concurrent.ConcurrentDictionary<int, Framebuffer>()
+    // Live WebRTC <video srcObject> frames polled from Platform.VideoDecode.getFramebuffers()
+    // keyed by DOM nodeId -> (frameHandle in videoFrames, Framebuffer ref).
+    let webRtcVideoHandles = Collections.Concurrent.ConcurrentDictionary<int, int * Framebuffer>()
+    let webRtcSyncGate = obj()
     let mutable disposed = false
+    let syncWebRtcVideoFrames () =
+        lock webRtcSyncGate (fun () ->
+            if not disposed then
+                match Platform.VideoDecode.getFramebuffers() with
+                | None ->
+                    if not webRtcVideoHandles.IsEmpty then
+                        let keys = webRtcVideoHandles.Keys |> Seq.toArray
+                        for nodeId in keys do
+                            match webRtcVideoHandles.TryRemove nodeId with
+                            | true, (oldHandle, _) -> videoFrames.TryRemove oldHandle |> ignore
+                            | _ -> ()
+                | Some live ->
+                    if not webRtcVideoHandles.IsEmpty then
+                        let keys = webRtcVideoHandles.Keys |> Seq.toArray
+                        for nodeId in keys do
+                            if not (live.ContainsKey nodeId) then
+                                match webRtcVideoHandles.TryRemove nodeId with
+                                | true, (oldHandle, _) -> videoFrames.TryRemove oldHandle |> ignore
+                                | _ -> ()
+                    for KeyValue(nodeId, fb) in live do
+                        if nodeId > 0 then
+                            let mutable unchanged = false
+                            let mutable oldHandle = 0
+                            match webRtcVideoHandles.TryGetValue nodeId with
+                            | true, (h, prevFb) ->
+                                if obj.ReferenceEquals(prevFb, fb) then unchanged <- true
+                                else oldHandle <- h
+                            | _ -> ()
+                            if not unchanged then
+                                let handle = allocateImageHandle()
+                                videoFrames.[handle] <- fb
+                                webRtcVideoHandles.[nodeId] <- (handle, fb)
+                                if oldHandle <> 0 then
+                                    videoFrames.TryRemove oldHandle |> ignore)
     let cancellationToken = defaultArg cancellationToken Threading.CancellationToken.None
     let maxResourceFetches = defaultArg maxResourceFetches Int32.MaxValue
     let maxResourceBytes = defaultArg maxResourceBytes Int64.MaxValue
@@ -876,7 +914,19 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
             | _ -> ()
         if resource.Events.Count = 0 then None else Some (resource.Events.Dequeue())
     member _.HasReadyMedia = lock mediaWakeGate (fun () -> readyMedia.Count > 0)
-    member _.HasVideoFrame = not videoFrames.IsEmpty
+    member _.SyncWebRtcVideoFrames() = syncWebRtcVideoFrames ()
+    member _.TryGetWebRtcVideoFrame(nodeId: int) : (int * Framebuffer) option =
+        syncWebRtcVideoFrames ()
+        match webRtcVideoHandles.TryGetValue nodeId with
+        | true, entry -> Some entry
+        | _ -> None
+    member _.GetWebRtcVideoFrames() : (int * int * Framebuffer)[] =
+        syncWebRtcVideoFrames ()
+        [| for KeyValue(nodeId, (handle, fb)) in webRtcVideoHandles -> (nodeId, handle, fb) |]
+    member _.HasVideoFrame =
+        if not disposed && Platform.VideoDecode.hasDecodedFrame () then
+            syncWebRtcVideoFrames ()
+        not videoFrames.IsEmpty
     member internal _.SetSharedCanvas(basePtr: nativeint, capacity: int) = canvases.SetSharedMemory(basePtr, capacity)
     member internal _.RasterCanvases operations = canvases.Apply operations
     member internal _.ReadCanvasPixels(id: int, w: int, h: int, sx: int, sy: int, sw: int, sh: int) =
@@ -930,6 +980,9 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
             replayImages.Clear()
             for resource in media.Values do this.ResetMedia resource
             media.Clear()
+            lock webRtcSyncGate (fun () ->
+                webRtcVideoHandles.Clear()
+                videoFrames.Clear())
             images.Clear()
             canvases.Clear()
 

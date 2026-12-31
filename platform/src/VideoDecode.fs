@@ -419,21 +419,37 @@ let stepCaptureFrame sessionId index =
             else Waiting
         | _ -> Unavailable "Media was not opened with the capture clock") (Unavailable "Media source closed")
 
+/// Thread-safe, zero-copy snapshot of all active decoded video framebuffers keyed by DOM nodeId.
+/// Used by multi-tile live `<video srcObject>` compositor polling. Skips unbound (`NodeId <= 0`),
+/// removed, and errored sessions; if multiple sessions target the same `NodeId`, keeps the freshest frame.
 let getFramebuffers () : Dictionary<int, Framebuffer> option =
     lock sessionsLock (fun () ->
-        let mutable frames = None
+        let mutable frames : Dictionary<int, Framebuffer> option = None
+        let mutable bestSerial : Dictionary<int, int64> option = None
         for s in sessions.Values do
-            match s.Frame with
-            | Some fb ->
-                let map =
-                    match frames with
-                    | Some map -> map
-                    | None ->
-                        let map = Dictionary<int, Framebuffer>()
-                        frames <- Some map
-                        map
-                map.[s.NodeId] <- fb
-            | None -> ()
+            if not s.Removed && s.NodeId > 0 && s.State <> ErrorState then
+                match s.Frame with
+                | Some fb ->
+                    let map =
+                        match frames with
+                        | Some map -> map
+                        | None ->
+                            let map = Dictionary<int, Framebuffer>()
+                            frames <- Some map
+                            map
+                    let serials =
+                        match bestSerial with
+                        | Some d -> d
+                        | None ->
+                            let d = Dictionary<int, int64>()
+                            bestSerial <- Some d
+                            d
+                    match serials.TryGetValue(s.NodeId) with
+                    | true, prev when prev > s.Serial -> ()
+                    | _ ->
+                        serials.[s.NodeId] <- s.Serial
+                        map.[s.NodeId] <- fb
+                | None -> ()
         frames)
 
 // Validate the small EBML header's DocType; ffmpeg's Matroska demuxer itself also accepts MKV.

@@ -1210,7 +1210,7 @@ module private DocumentRuntime =
             // queue the common stacks before the probe, in one host batch.
             // nextId estimates tree size without a traversal; it only controls
             // prefetch. The probe still settles any other faces it discovers.
-            if doc.Cache.IsEmpty && doc.Factory.nextId > 2048
+            if doc.Cache.Entries.Count = 0 && doc.Factory.nextId > 2048
                && not doc.PendingFonts then
                 let families = [ "monospace"; "sans-serif"; "serif" ]
                 Fonts.resolvedFace [ "DejaVu Sans"; "sans-serif" ] 400 false |> ignore
@@ -1437,6 +1437,21 @@ module private DocumentRuntime =
     let mutable unreadyFrames = 0
     let mutable unreadySinceMs = -1L
     let mutable unreadySlowLogged = false
+
+    /// Clears all per-document caches in DocumentRuntime (paint, keyframes, extent, readiness,
+    /// media-query, web-font answers) while preserving `systemFaceCache` across warm resets.
+    let resetDocumentCaches () =
+        resetPaintCache ()
+        lastExtentRoot <- None
+        lastExtentSize <- (0.0, 0.0)
+        resolvedKeyframeCache.Clear()
+        lastAnimDoc <- null
+        lastAnimRoot <- null
+        lastAnimSheet <- null
+        lastHasAnim <- false
+        unreadyFrames <- 0
+        unreadySinceMs <- -1L
+        unreadySlowLogged <- false
 
     /// A document whose frames stay not ready says once, on stderr, what holds them: the shell
     /// gives up on a ready frame after 30 s.
@@ -2552,12 +2567,37 @@ module private DocumentJs =
             | Some _ -> invoke0 doc "teardown"
             | None -> ()
         finally
-            DocumentRuntime.resetPaintCache ()
+            controls <- []
+            extendedMedia <- false
+            inInput <- false
+            inputLinks <- []
+            DocumentRuntime.resetDocumentCaches ()
             Browser.DomBindings.Install.detachWebAnimations ()
             Browser.DomBindings.FontLoading.detach ()
             Browser.DomBindings.Binding.resetNodeInitializer ()
             VmDom.detach (context doc)
             VmDocument.dispose doc
+
+    /// Warm-reset handler for OpReset (15uy): tears down per-document DOM/world/web-font state
+    /// while keeping the pre-baked JS realm and `DocumentRuntime.systemFaceCache` intact.
+    let warmReset () =
+        try
+            match Native.loadDocumentState<VmDocument.Document> () with
+            | Some doc -> dispose doc
+            | None ->
+                controls <- []
+                extendedMedia <- false
+                inInput <- false
+                inputLinks <- []
+                DocumentRuntime.resetDocumentCaches ()
+                Browser.DomBindings.Install.detachWebAnimations ()
+                Browser.DomBindings.FontLoading.detach ()
+                Browser.DomBindings.Binding.resetNodeInitializer ()
+        finally
+            Native.storeDocumentState<VmDocument.Document> None
+        ResourceStore.install (ResourceStore.create ())
+        Fonts.install (Fonts.create ())
+        CanvasBacking.install (CanvasBacking.create ())
 
 /// Single snapshot entry for all document and oracle requests. The compiler supplies one iteration.
 let documentMain (iterations: int) : int64 =
@@ -2746,6 +2786,9 @@ let documentMain (iterations: int) : int64 =
                 let world = Browser.DomBindings.Types.world ()
                 Crypto.install world.Realm
                 Compression.install world.Realm
+                output.Byte 0
+            | 15 ->
+                DocumentJs.warmReset ()
                 output.Byte 0
             | _ -> failwith "Unknown VM document request"
         with ex ->

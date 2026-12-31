@@ -733,7 +733,7 @@ let private gpuCall (op: int64) (arg: int64) (extra: int64) : int64 =
                         realm.SubmitSlice(ids, n)
                     0L
                 | 80 ->
-                    // presentTextureToShm(texId) -> uses persistent 3-slot staging buffer ring + reusable scratch + SHM Span<byte>.
+                    // presentTextureToShm(texId) -> uses persistent 3-slot staging buffer ring + direct ReadBufferSpan into canvas SHM Span<byte>.
                     // Returns shmOffset (>= 0), -2L when staged in realm (SHM full / unavailable), or -1L on invalid dimensions.
                     let t = realm.Textures.[argInt arg]
                     let rowBytes64 = uint64 t.Width * 4UL
@@ -751,20 +751,26 @@ let private gpuCall (op: int64) (arg: int64) (extra: int64) : int64 =
                         slot.Fence <- Some f
                         dev.WaitFence(f, UInt64.MaxValue) |> ignore
                         slot.Fence <- Option.None
-                        let px = realm.GetPresentScratch total
-                        dev.ReadBuffer(rb, 0UL, px)
                         let struct (shmPtr, shmOff) = beginCanvasShmFn total
-                        let offset =
-                            if shmPtr <> 0n && shmOff >= 0 then
-                                ReadOnlySpan<byte>(px, 0, total).CopyTo(Span<byte>(shmPtr.ToPointer(), total))
-                                commitCanvasShmFn shmOff total
+                        if shmPtr <> 0n && shmOff >= 0 then
+                            dev.ReadBufferSpan(rb, 0UL, Span<byte>(shmPtr.ToPointer(), total))
+                            let offset = commitCanvasShmFn shmOff total
+                            if offset >= 0 then int64 offset
                             else
-                                stageCanvasShmFn px
-                        if offset >= 0 then int64 offset
+                                let fallback = GC.AllocateUninitializedArray<byte> total
+                                dev.ReadBuffer(rb, 0UL, fallback)
+                                realm.SetStaged fallback
+                                realm.LogPresentOverflowOnce(sprintf "presentTextureToShm SHM commit failed for %ux%u (%d bytes); staged in realm (sentinel -2)" t.Width t.Height total)
+                                -2L
                         else
-                            realm.SetStaged(Array.copy px)
-                            realm.LogPresentOverflowOnce(sprintf "presentTextureToShm SHM unavailable/full for %ux%u (%d bytes); staged in realm (sentinel -2)" t.Width t.Height total)
-                            -2L
+                            let px = realm.GetPresentScratch total
+                            dev.ReadBuffer(rb, 0UL, px)
+                            let offset = stageCanvasShmFn px
+                            if offset >= 0 then int64 offset
+                            else
+                                realm.SetStaged(Array.copy px)
+                                realm.LogPresentOverflowOnce(sprintf "presentTextureToShm SHM unavailable/full for %ux%u (%d bytes); staged in realm (sentinel -2)" t.Width t.Height total)
+                                -2L
                 | _ -> -1L
     with ex ->
         if Environment.GetEnvironmentVariable("WEBGPU_TRACE") = "1" then

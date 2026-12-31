@@ -193,7 +193,7 @@ let run (config: SimConfig) : SimResult =
                 Browser.EngineResources.renderSettled (fun () ->
                     let (layoutBox, _) =
                         Browser.LayoutService.layoutRoot
-                            mutableRoot (float config.Width) (float config.Height) stylesheet ctx Map.empty stats
+                            mutableRoot (float config.Width) (float config.Height) stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats
                     eprintfn "[timing] layout: %dms" sw.ElapsedMilliseconds; sw.Restart()
                     Browser.RenderService.paint layoutBox)
             eprintfn "[timing] paint: %dms" sw.ElapsedMilliseconds; sw.Restart()

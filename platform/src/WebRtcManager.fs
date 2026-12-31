@@ -99,9 +99,22 @@ module Sdp =
 type private ParsedIceConfig = {
     StunServers: IPEndPoint list
     TurnServers: TurnServerConfig list
+    TurnTcpUrls: string list
 }
 
-let private parseIceUrl (url: string) (username: string) (credential: string) (accStun: ResizeArray<IPEndPoint>) (accTurn: ResizeArray<TurnServerConfig>) =
+let private parseIceQueryTransport (query: string) : string =
+    if String.IsNullOrWhiteSpace query then ""
+    else
+        query.Split('&', StringSplitOptions.RemoveEmptyEntries)
+        |> Array.tryPick (fun kv ->
+            let idx = kv.IndexOf('=')
+            if idx > 0 then
+                let k = kv.[..idx - 1].Trim().ToLowerInvariant()
+                if k = "transport" then Some (kv.[idx + 1..].Trim().ToLowerInvariant()) else None
+            else None)
+        |> Option.defaultValue ""
+
+let private parseIceUrl (url: string) (username: string) (credential: string) (accStun: ResizeArray<IPEndPoint>) (accTurn: ResizeArray<TurnServerConfig>) (accTurnTcp: ResizeArray<string>) =
     if not (String.IsNullOrWhiteSpace url) then
         let trimmed = url.Trim()
         let isTurn = trimmed.StartsWith("turn:", StringComparison.OrdinalIgnoreCase)
@@ -112,6 +125,11 @@ let private parseIceUrl (url: string) (username: string) (credential: string) (a
             let rest = trimmed.[colonIdx + 1..]
             let qIdx = rest.IndexOf('?')
             let hostPort = if qIdx >= 0 then rest.[..qIdx - 1] else rest
+            let query = if qIdx >= 0 && qIdx + 1 < rest.Length then rest.[qIdx + 1..] else ""
+            let transport = parseIceQueryTransport query
+            let useTls = isTurns || transport = "tls"
+            let wantTcp = transport = "tcp"
+            let defaultPort = if useTls then 5349 else 3478
             let host, port =
                 if hostPort.StartsWith("[", StringComparison.Ordinal) then
                     let rb = hostPort.IndexOf(']')
@@ -119,23 +137,26 @@ let private parseIceUrl (url: string) (username: string) (credential: string) (a
                         let h = hostPort.[1..rb - 1]
                         let p =
                             if rb + 2 <= hostPort.Length && hostPort.[rb + 1] = ':' then
-                                match Int32.TryParse(hostPort.[rb + 2..]) with true, v -> v | _ -> 3478
-                            else 3478
+                                match Int32.TryParse(hostPort.[rb + 2..]) with true, v -> v | _ -> defaultPort
+                            else defaultPort
                         h, p
-                    else hostPort, 3478
+                    else hostPort, defaultPort
                 else
                     let lastColon = hostPort.LastIndexOf(':')
                     if lastColon > 0 then
-                        let p = match Int32.TryParse(hostPort.[lastColon + 1..]) with true, v -> v | _ -> (if isTurns then 5349 else 3478)
+                        let p = match Int32.TryParse(hostPort.[lastColon + 1..]) with true, v -> v | _ -> defaultPort
                         hostPort.[..lastColon - 1], p
                     else
-                        hostPort, (if isTurns then 5349 else 3478)
+                        hostPort, defaultPort
             try
                 let addrs = Dns.GetHostAddresses(host)
                 if addrs.Length > 0 then
                     let ep = IPEndPoint(addrs.[0], port)
                     if isTurn || isTurns then
-                        accTurn.Add({ Endpoint = ep; Username = username; Password = credential; IsTls = isTurns })
+                        if wantTcp && not useTls then
+                            accTurnTcp.Add(trimmed)
+                            eprintfn "[WebRtcManager] TURN ?transport=tcp parsed for %s:%d (TurnServerConfig currently exposes IsTls only; plaintext TCP requires rbt-webrtc TurnClient update)" host port
+                        accTurn.Add({ Endpoint = ep; Username = username; Password = credential; IsTls = useTls })
                     else
                         accStun.Add(ep)
             with _ -> ()
@@ -143,6 +164,7 @@ let private parseIceUrl (url: string) (username: string) (credential: string) (a
 let private parseIceServersFromStrings (entries: string list) : ParsedIceConfig =
     let stuns = ResizeArray<IPEndPoint>()
     let turns = ResizeArray<TurnServerConfig>()
+    let turnTcp = ResizeArray<string>()
     for entry in entries do
         if not (String.IsNullOrWhiteSpace entry) then
             let t = entry.Trim()
@@ -155,11 +177,11 @@ let private parseIceServersFromStrings (entries: string list) : ParsedIceConfig 
                             let user = Json.tryProp "username" el |> Option.bind Json.tryString |> Option.defaultValue ""
                             let cred = Json.tryProp "credential" el |> Option.bind Json.tryString |> Option.defaultValue ""
                             match Json.tryProp "urls" el with
-                            | Some (Json.String s) -> parseIceUrl s user cred stuns turns
+                            | Some (Json.String s) -> parseIceUrl s user cred stuns turns turnTcp
                             | Some (Json.Array arr) ->
                                 for u in arr do
                                     match u with
-                                    | Json.String s -> parseIceUrl s user cred stuns turns
+                                    | Json.String s -> parseIceUrl s user cred stuns turns turnTcp
                                     | _ -> ()
                             | _ -> ()
                         | _ -> ()
@@ -168,13 +190,13 @@ let private parseIceServersFromStrings (entries: string list) : ParsedIceConfig 
                     | Json.Array arr ->
                         for item in arr do
                             match item with
-                            | Json.String s -> parseIceUrl s "" "" stuns turns
+                            | Json.String s -> parseIceUrl s "" "" stuns turns turnTcp
                             | _ -> handleObj item
                     | _ -> ()
                 | Error _ -> ()
             else
-                parseIceUrl t "" "" stuns turns
-    { StunServers = List.ofSeq stuns; TurnServers = List.ofSeq turns }
+                parseIceUrl t "" "" stuns turns turnTcp
+    { StunServers = List.ofSeq stuns; TurnServers = List.ofSeq turns; TurnTcpUrls = List.ofSeq turnTcp }
 
 // ============================================================================
 // Track / Media State
@@ -189,16 +211,22 @@ type private RemoteTrackMedia = {
     mutable VideoNodeId: int
     AudioTrack: Platform.LiveAudioEngine.MixerTrack option
     AudioDecoder: Platform.LiveAudioEngine.OpusDecoder option
+    mutable PendingFecForLost: bool
+    mutable LastAudioTs: uint32
+    mutable LastOpusPacket: byte[] option
 }
 
 type private LocalCaptureTrack = {
     TrackId: string
     StreamId: string
     Kind: string // "video" | "audio"
-    DeviceId: string
-    Width: int
-    Height: int
-    Fps: int
+    mutable DeviceId: string
+    mutable Width: int
+    mutable Height: int
+    mutable Fps: int
+    mutable EchoCancellation: bool
+    mutable NoiseSuppression: bool
+    mutable AutoGainControl: bool
     Synthetic: bool
     Screen: bool
     mutable Enabled: bool
@@ -217,8 +245,10 @@ type private PeerRecord = {
     Id: int
     Peer: BidirectionalPeer
     mutable DefaultVideoNodeId: int
+    mutable ConfigJson: Json.JsonValue
     RemoteByMid: ConcurrentDictionary<string, RemoteTrackMedia>
     DataChannelLabels: ConcurrentDictionary<uint16, string>
+    SenderParams: ConcurrentDictionary<string, Json.JsonValue>
     Sync: obj
 }
 
@@ -301,6 +331,84 @@ let private tryGetBool (el: Json.JsonValue) (name: string) =
 let private tryGetInt (el: Json.JsonValue) (name: string) =
     Json.tryProp name el |> Option.bind Json.tryInt
 
+let private tryGetFloat (el: Json.JsonValue) (name: string) =
+    match Json.tryProp name el with
+    | Some (Json.Number n) -> Some n
+    | _ -> None
+
+let private tryGetConstraintInt (constraints: Json.JsonValue) (name: string) (fallback: int) =
+    match Json.tryProp name constraints with
+    | Some (Json.Number n) -> int n
+    | Some (Json.Object _ as o) ->
+        tryGetInt o "exact"
+        |> Option.orElseWith (fun () -> tryGetInt o "ideal")
+        |> Option.orElseWith (fun () -> tryGetInt o "max")
+        |> Option.orElseWith (fun () -> tryGetInt o "min")
+        |> Option.defaultValue fallback
+    | _ -> fallback
+
+let private tryGetConstraintBool (constraints: Json.JsonValue) (name: string) (fallback: bool) =
+    match Json.tryProp name constraints with
+    | Some (Json.Bool b) -> b
+    | Some (Json.Object _ as o) ->
+        tryGetBool o "exact"
+        |> Option.orElseWith (fun () -> tryGetBool o "ideal")
+        |> Option.defaultValue fallback
+    | _ -> fallback
+
+let private tryGetConstraintString (constraints: Json.JsonValue) (name: string) : string option =
+    match Json.tryProp name constraints with
+    | Some (Json.String s) when not (String.IsNullOrWhiteSpace s) -> Some s
+    | Some (Json.Object _ as o) ->
+        tryGetString o "exact"
+        |> Option.orElseWith (fun () -> tryGetString o "ideal")
+        |> Option.filter (fun s -> not (String.IsNullOrWhiteSpace s))
+    | _ -> None
+
+let private videoCodecFromMimeOrName (s: string) : Platform.LiveVideoCodec.VideoCodec option =
+    if String.IsNullOrWhiteSpace s then None
+    else
+        let n = s.Trim().ToLowerInvariant()
+        if n.Contains("vp9") then Some Platform.LiveVideoCodec.VideoCodec.VP9
+        elif n.Contains("vp8") then Some Platform.LiveVideoCodec.VideoCodec.VP8
+        elif n.Contains("h264") then Some Platform.LiveVideoCodec.VideoCodec.H264
+        else None
+
+let private pickPreferredVideoCodec (t: Transceiver) : Platform.LiveVideoCodec.VideoCodec =
+    let fromList (xs: CodecCapability list) =
+        xs |> List.tryPick (fun c -> videoCodecFromMimeOrName c.Name)
+    fromList t.CodecPreferences
+    |> Option.orElseWith (fun () -> fromList t.NegotiatedCodecs)
+    |> Option.defaultValue Platform.LiveVideoCodec.VideoCodec.VP8
+
+let private codecCapabilityToJson (kindStr: string) (c: CodecCapability) : Json.JsonValue =
+    let fields = ResizeArray<string * Json.JsonValue>()
+    fields.Add("mimeType", jStr $"{kindStr}/{c.Name}")
+    fields.Add("clockRate", jInt c.ClockRate)
+    match c.Channels with
+    | Some ch -> fields.Add("channels", jInt ch)
+    | None -> ()
+    match c.Fmtp with
+    | Some f -> fields.Add("sdpFmtpLine", jStr f)
+    | None -> ()
+    Json.Object (List.ofSeq fields)
+
+let private defaultConfigurationJson (iceServers: string list) : Json.JsonValue =
+    let serversJson =
+        iceServers
+        |> List.tryPick (fun s ->
+            if not (String.IsNullOrWhiteSpace s) && s.Trim().StartsWith("[", StringComparison.Ordinal) then
+                match Json.parse s with Ok (Json.Array _ as arr) -> Some arr | _ -> None
+            else None)
+        |> Option.defaultValue (Json.Array [])
+    Json.Object [
+        "iceServers", serversJson
+        "iceTransportPolicy", jStr "all"
+        "bundlePolicy", jStr "balanced"
+        "rtcpMuxPolicy", jStr "require"
+        "iceCandidatePoolSize", jInt 0
+    ]
+
 let private tryGetStringList (el: Json.JsonValue) (name: string) =
     Json.tryProp name el
     |> Option.bind Json.tryStringList
@@ -348,6 +456,7 @@ type Session(?onReady: unit -> unit) =
     let trackNodeBindings = ConcurrentDictionary<string, int>()  // trackId -> dom nodeId (even if registered before first frame)
     let localTracks = ConcurrentDictionary<string, LocalCaptureTrack>()
     let audioMixerLock = obj()
+    let audioPreprocessor = new Platform.LiveAudioEngine.AudioPreprocessor(48000, 2, enableAec = true, enableNs = true, enableAgc = true)
     let mutable audioMixer : Platform.LiveAudioEngine.AudioMixer option = None
     let rtcEvents = Queue<int * RtcEventKind>()
     let mutable nextPcId = 0
@@ -368,6 +477,7 @@ type Session(?onReady: unit -> unit) =
             | Some m -> m
             | None ->
                 let m = new Platform.LiveAudioEngine.AudioMixer()
+                m.OnMixedFrame <- Some (fun pcm -> audioPreprocessor.FeedRenderReference(pcm))
                 m.StartPlayback()
                 audioMixer <- Some m
                 m)
@@ -520,6 +630,9 @@ type Session(?onReady: unit -> unit) =
                         VideoNodeId = nodeId
                         AudioTrack = audioTrack
                         AudioDecoder = audioDec
+                        PendingFecForLost = false
+                        LastAudioTs = 0u
+                        LastOpusPacket = None
                     })
             enqueue pcId (RtcJsonEvent (jObj [ "pcId", jInt pcId; "kind", jStr "track"; "mediaKind", jStr kindStr; "mid", jStr mid; "trackId", jStr trackId; "streamIds", jStrArr streamIds ])) true
 
@@ -540,37 +653,71 @@ type Session(?onReady: unit -> unit) =
                         let rt = {
                             TrackId = tid; StreamId = $"stream-{pcId}-{mid}"; Mid = mid; Kind = "video"
                             VideoSessionId = sid; VideoNodeId = nodeId; AudioTrack = None; AudioDecoder = None
+                            PendingFecForLost = false; LastAudioTs = 0u; LastOpusPacket = None
                         }
                         recd.RemoteByMid.[mid] <- rt
                         Some rt)
             match rtOpt with
             | Some rt when rt.VideoSessionId > 0 ->
-                let liveCodec =
+                let liveCodecOpt =
                     match codec with
-                    | Codec.VP8 -> Platform.LiveVideoCodec.VideoCodec.VP8
-                    | _ -> Platform.LiveVideoCodec.VideoCodec.H264
-                Platform.VideoDecode.feedWebRtcCodecFrame rt.VideoSessionId liveCodec frameBytes isKf ts
+                    | Codec.VP8 -> Some Platform.LiveVideoCodec.VideoCodec.VP8
+                    | Codec.VP9 -> Some Platform.LiveVideoCodec.VideoCodec.VP9
+                    | Codec.H264 -> Some Platform.LiveVideoCodec.VideoCodec.H264
+                    | Codec.Opus | Codec.Unknown _ -> None
+                match liveCodecOpt with
+                | Some liveCodec ->
+                    Platform.VideoDecode.feedWebRtcCodecFrame rt.VideoSessionId liveCodec frameBytes isKf ts
+                | None -> ()
             | _ -> ()
 
-        peer.OnAudioFrame <- fun (mid, opusBytes, _ts) ->
+        peer.OnAudioFrame <- fun (mid, opusBytes, ts) ->
             match recd.RemoteByMid.TryGetValue(mid) with
             | true, rt ->
                 match rt.AudioDecoder, rt.AudioTrack with
                 | Some dec, Some tr ->
+                    if rt.PendingFecForLost then
+                        // Prefer in-band FEC carried inside this subsequent packet before falling back to PLC.
+                        let recovered =
+                            match dec.DecodeFec(opusBytes, 960) with
+                            | Some fecPcm -> Some fecPcm
+                            | None -> dec.Decode(null, 960)
+                        match recovered with
+                        | Some pcm -> tr.WritePcm(pcm, pcm.Length / dec.Channels, dec.Channels)
+                        | None -> ()
+                        rt.PendingFecForLost <- false
+                    rt.LastAudioTs <- ts
+                    rt.LastOpusPacket <- Some opusBytes
                     match dec.Decode(opusBytes) with
                     | Some pcm -> tr.WritePcm(pcm, pcm.Length / dec.Channels, dec.Channels)
                     | None -> ()
                 | _ -> ()
             | _ -> ()
 
-        peer.OnAudioPacketLost <- fun (mid, _seq, _ts) ->
+        peer.OnAudioPacketLost <- fun (mid, _seq, ts) ->
             match recd.RemoteByMid.TryGetValue(mid) with
             | true, rt ->
                 match rt.AudioDecoder, rt.AudioTrack with
                 | Some dec, Some tr ->
-                    match dec.Decode(null, 960) with
-                    | Some pcm -> tr.WritePcm(pcm, pcm.Length / dec.Channels, dec.Channels)
-                    | None -> ()
+                    if rt.PendingFecForLost then
+                        // Consecutive loss: conceal the previous lost frame via PLC immediately.
+                        match dec.Decode(null, 960) with
+                        | Some pcm -> tr.WritePcm(pcm, pcm.Length / dec.Channels, dec.Channels)
+                        | None -> ()
+                    match rt.LastOpusPacket with
+                    | Some newerPkt when int32 (rt.LastAudioTs - ts) > 0 ->
+                        // We already received a later packet: attempt DecodeFec directly, else PLC.
+                        let recovered =
+                            match dec.DecodeFec(newerPkt, 960) with
+                            | Some fecPcm -> Some fecPcm
+                            | None -> dec.Decode(null, 960)
+                        match recovered with
+                        | Some pcm -> tr.WritePcm(pcm, pcm.Length / dec.Channels, dec.Channels)
+                        | None -> ()
+                        rt.PendingFecForLost <- false
+                    | _ ->
+                        // Defer concealment by 1 packet so the next arriving packet can run DecodeFec.
+                        rt.PendingFecForLost <- true
                 | _ -> ()
             | _ -> ()
 
@@ -594,12 +741,10 @@ type Session(?onReady: unit -> unit) =
             enqueue pcId (RtcError $"%A{err}") true
 
     let startLocalVideoLoop (track: LocalCaptureTrack) =
-        if track.Worker.IsNone then
-            let w = track.Width
-            let h = track.Height
-            let fps = max 5 (min 30 track.Fps)
+        if track.Worker.IsNone && track.Camera.IsNone then
             let onCapturedFrame (frameIdx: int) (fb: Framebuffer) =
                 if not track.Stopped && track.Enabled then
+                    let fps = max 5 (min 60 track.Fps)
                     let ts = uint32 (int64 frameIdx * (90000L / int64 fps))
                     if track.PreviewVideoSessionId > 0 then
                         Platform.VideoDecode.feedWebRtcFramebuffer track.PreviewVideoSessionId fb ts
@@ -608,21 +753,35 @@ type Session(?onReady: unit -> unit) =
                         let peer, mid, codec = kv.Value
                         if peer.ConnectionState = PeerConnectionState.Connected then
                             let enc =
-                                track.VideoEncoders.GetOrAdd(pcId, fun _ ->
-                                    new Platform.LiveVideoCodec.LiveVideoEncoder(codec, fb.W, fb.H, fps, 600))
-                            match enc.Encode(fb) with
-                            | Some bytes ->
+                                match track.VideoEncoders.TryGetValue(pcId) with
+                                | true, existing when existing.Codec = codec && existing.Width = fb.W && existing.Height = fb.H -> existing
+                                | true, stale ->
+                                    track.VideoEncoders.TryRemove(pcId) |> ignore
+                                    try (stale :> IDisposable).Dispose() with _ -> ()
+                                    let fresh = new Platform.LiveVideoCodec.LiveVideoEncoder(codec, fb.W, fb.H, fps, 600)
+                                    track.VideoEncoders.[pcId] <- fresh
+                                    fresh
+                                | false, _ ->
+                                    let fresh = new Platform.LiveVideoCodec.LiveVideoEncoder(codec, fb.W, fb.H, fps, 600)
+                                    track.VideoEncoders.[pcId] <- fresh
+                                    fresh
+                            match enc.EncodeWithKeyframeFlag(fb) with
+                            | Some (bytes, isKeyframe) ->
                                 let rtpCodec =
                                     match codec with
                                     | Platform.LiveVideoCodec.VideoCodec.VP8 -> Codec.VP8
+                                    | Platform.LiveVideoCodec.VideoCodec.VP9 -> Codec.VP9
                                     | Platform.LiveVideoCodec.VideoCodec.H264 -> Codec.H264
-                                peer.SendVideoFrame(mid, rtpCodec, bytes, ts, frameIdx % (fps * 2) = 0) |> ignore
+                                peer.SendVideoFrame(mid, rtpCodec, bytes, ts, isKeyframe) |> ignore
                             | None -> ()
 
             let th = Thread(fun () ->
                 let mutable idx = 0
-                let sleepMs = max 20 (1000 / fps)
                 while not track.Stopped && not disposed do
+                    let w = max 16 track.Width
+                    let h = max 16 track.Height
+                    let fps = max 5 (min 60 track.Fps)
+                    let sleepMs = max 16 (1000 / fps)
                     let fbOpt =
                         if track.Screen then
                             match Platform.MediaCapture.ScreenCapture.captureFrame w h with
@@ -640,11 +799,10 @@ type Session(?onReady: unit -> unit) =
                     Thread.Sleep(sleepMs))
             th.IsBackground <- true
             th.Name <- $"WebRtcVideoCapture-{track.TrackId}"
-            track.Worker <- Some th
 
             let usedPhysicalCam =
                 if not track.Synthetic && not track.Screen && not (String.IsNullOrWhiteSpace track.DeviceId) && track.DeviceId.StartsWith("/dev/video", StringComparison.Ordinal) then
-                    let cam = new Platform.MediaCapture.V4l2CameraCapture(track.DeviceId, w, h)
+                    let cam = new Platform.MediaCapture.V4l2CameraCapture(track.DeviceId, track.Width, track.Height, track.Fps)
                     let mutable camIdx = 0
                     match cam.Start(fun fb ->
                         onCapturedFrame camIdx fb
@@ -658,10 +816,11 @@ type Session(?onReady: unit -> unit) =
                 else false
 
             if not usedPhysicalCam then
+                track.Worker <- Some th
                 th.Start()
 
     let startLocalAudioLoop (track: LocalCaptureTrack) =
-        if track.Worker.IsNone then
+        if track.Worker.IsNone && track.Mic.IsNone then
             let enc = new Platform.LiveAudioEngine.OpusEncoder(48000, 2, Platform.LiveAudioEngine.OpusApplication.Voip)
             track.AudioEncoder <- Some enc
             let mutable tsCounter = 0u
@@ -681,7 +840,10 @@ type Session(?onReady: unit -> unit) =
                 if not track.Synthetic then
                     let mic = new Platform.LiveAudioEngine.MicrophoneCapture(48000, 2, 960)
                     let pref = if String.IsNullOrWhiteSpace track.DeviceId || track.DeviceId = "default" || track.DeviceId = "synthetic-audio" then None else Some track.DeviceId
-                    if mic.Start(onPcmFrame, ?preferredSource = pref, preferEchoCancel = true) then
+                    audioPreprocessor.AecEnabled <- track.EchoCancellation
+                    audioPreprocessor.NsEnabled <- track.NoiseSuppression
+                    audioPreprocessor.AgcEnabled <- track.AutoGainControl
+                    if mic.Start(onPcmFrame, ?preferredSource = pref, preferEchoCancel = track.EchoCancellation, preprocessor = audioPreprocessor) then
                         track.Mic <- Some mic
                         true
                     else
@@ -712,7 +874,7 @@ type Session(?onReady: unit -> unit) =
                 StunServers = parsedIce.StunServers
                 TurnServers = parsedIce.TurnServers
                 IncludeLoopback = true
-                EnableIPv6 = false
+                EnableIPv6 = true
                 IceCheckIntervalMs = 20
                 IceConsentIntervalMs = 1500
         }
@@ -721,8 +883,10 @@ type Session(?onReady: unit -> unit) =
             Id = id
             Peer = peer
             DefaultVideoNodeId = 0
+            ConfigJson = defaultConfigurationJson iceServers
             RemoteByMid = ConcurrentDictionary<string, RemoteTrackMedia>()
             DataChannelLabels = ConcurrentDictionary<uint16, string>()
+            SenderParams = ConcurrentDictionary<string, Json.JsonValue>()
             Sync = obj()
         }
         wirePeerCallbacks recd
@@ -931,9 +1095,10 @@ type Session(?onReady: unit -> unit) =
                     match recd.Peer.AddTransceiver(kind, dir, trackId, streams) with
                     | Ok t ->
                         let mid = t.Mid |> Option.defaultValue "0"
+                        let prefCodec = pickPreferredVideoCodec t
                         match localTracks.TryGetValue(trackId) with
                         | true, lt ->
-                            lt.AttachedPeers.[pcId] <- (recd.Peer, mid, Platform.LiveVideoCodec.VideoCodec.H264)
+                            lt.AttachedPeers.[pcId] <- (recd.Peer, mid, prefCodec)
                             if lt.Kind = "video" then startLocalVideoLoop lt
                             else startLocalAudioLoop lt
                         | _ -> ()
@@ -947,11 +1112,304 @@ type Session(?onReady: unit -> unit) =
                     let mid = tryGetString root "mid" |> Option.defaultValue "0"
                     for kv in localTracks do
                         match kv.Value.AttachedPeers.TryGetValue(pcId) with
-                        | true, (_, m, _) when m = mid -> kv.Value.AttachedPeers.TryRemove(pcId) |> ignore
+                        | true, (_, m, _) when m = mid ->
+                            kv.Value.AttachedPeers.TryRemove(pcId) |> ignore
+                            match kv.Value.VideoEncoders.TryRemove(pcId) with
+                            | true, enc -> try (enc :> IDisposable).Dispose() with _ -> ()
+                            | _ -> ()
                         | _ -> ()
                     match recd.Peer.RemoveTrack(mid) with
                     | Ok () -> jObj [ "ok", jBool true ]
                     | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
+
+            | "replaceTrack" ->
+                match peerRec () with
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
+                | Some recd ->
+                    let senderId = tryGetString root "senderId" |> Option.defaultValue ""
+                    let newTrackId = tryGetString root "trackId" |> Option.defaultValue ""
+                    let transceiverOpt =
+                        recd.Peer.GetTransceivers()
+                        |> List.tryFind (fun t ->
+                            (t.Mid |> Option.exists (fun m -> m = senderId))
+                            || (t.LocalTrackId |> Option.exists (fun tid -> tid = senderId)))
+                        |> Option.orElseWith (fun () ->
+                            match localTracks.TryGetValue(newTrackId) with
+                            | true, lt ->
+                                let wantKind = if lt.Kind = "audio" then MediaKind.Audio else MediaKind.Video
+                                recd.Peer.GetTransceivers() |> List.tryFind (fun t -> t.Kind = wantKind && not t.Stopped)
+                            | _ -> None)
+                    match transceiverOpt with
+                    | None -> jObj [ "ok", jBool false; "error", jStr $"NotFoundError: Sender '{senderId}' not found" ]
+                    | Some t ->
+                        let mid = t.Mid |> Option.defaultValue "0"
+                        // Detach any local track previously bound to (pcId, mid).
+                        for kv in localTracks do
+                            match kv.Value.AttachedPeers.TryGetValue(pcId) with
+                            | true, (_, m, _) when m = mid ->
+                                kv.Value.AttachedPeers.TryRemove(pcId) |> ignore
+                                match kv.Value.VideoEncoders.TryRemove(pcId) with
+                                | true, enc -> try (enc :> IDisposable).Dispose() with _ -> ()
+                                | _ -> ()
+                            | _ -> ()
+                        if String.IsNullOrWhiteSpace newTrackId then
+                            t.LocalTrackId <- None
+                            jObj [ "ok", jBool true; "mid", jStr mid; "trackId", Json.Null ]
+                        else
+                            match localTracks.TryGetValue(newTrackId) with
+                            | true, lt ->
+                                let codec = pickPreferredVideoCodec t
+                                t.LocalTrackId <- Some newTrackId
+                                lt.AttachedPeers.[pcId] <- (recd.Peer, mid, codec)
+                                if lt.Kind = "video" then startLocalVideoLoop lt
+                                else startLocalAudioLoop lt
+                                jObj [ "ok", jBool true; "mid", jStr mid; "trackId", jStr newTrackId ]
+                            | false, _ ->
+                                t.LocalTrackId <- Some newTrackId
+                                jObj [ "ok", jBool true; "mid", jStr mid; "trackId", jStr newTrackId ]
+
+            | "getParameters" ->
+                match peerRec () with
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
+                | Some recd ->
+                    let senderId = tryGetString root "senderId" |> Option.defaultValue "0"
+                    match recd.SenderParams.TryGetValue(senderId) with
+                    | true, saved ->
+                        Json.stringify (Json.Object [ "ok", jBool true; "params", saved ])
+                    | false, _ ->
+                        let tOpt =
+                            recd.Peer.GetTransceivers()
+                            |> List.tryFind (fun t ->
+                                (t.Mid |> Option.exists (fun m -> m = senderId))
+                                || (t.LocalTrackId |> Option.exists (fun tid -> tid = senderId)))
+                        let kindStr, codecsJson =
+                            match tOpt with
+                            | Some t ->
+                                let k = if t.Kind = MediaKind.Audio then "audio" else "video"
+                                let cs =
+                                    if not (List.isEmpty t.NegotiatedCodecs) then t.NegotiatedCodecs
+                                    elif not (List.isEmpty t.CodecPreferences) then t.CodecPreferences
+                                    elif t.Kind = MediaKind.Audio then DefaultCodecs.audio
+                                    else DefaultCodecs.video
+                                k, Json.Array [ for c in cs -> codecCapabilityToJson k c ]
+                            | None -> "video", Json.Array [ for c in DefaultCodecs.video -> codecCapabilityToJson "video" c ]
+                        let defParams =
+                            Json.Object [
+                                "transactionId", jStr (Guid.NewGuid().ToString("N"))
+                                "encodings", Json.Array [
+                                    Json.Object [
+                                        "active", jBool true
+                                        "maxBitrate", jInt (if kindStr = "audio" then 64000 else 1500000)
+                                    ]
+                                ]
+                                "codecs", codecsJson
+                                "headerExtensions", Json.Array [
+                                    for (id, uri) in DefaultCodecs.extmaps ->
+                                        Json.Object [ "id", jInt id; "uri", jStr uri; "encrypted", jBool false ]
+                                ]
+                                "rtcp", Json.Object [ "cname", jStr $"rbt-{pcId}"; "reducedSize", jBool true ]
+                            ]
+                        jObj [ "ok", jBool true; "params", defParams ]
+
+            | "setParameters" ->
+                match peerRec () with
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
+                | Some recd ->
+                    let senderId = tryGetString root "senderId" |> Option.defaultValue "0"
+                    match tryGetProp root "params" with
+                    | Some (Json.Object _ as pObj) ->
+                        recd.SenderParams.[senderId] <- pObj
+                        let tOpt =
+                            recd.Peer.GetTransceivers()
+                            |> List.tryFind (fun t ->
+                                (t.Mid |> Option.exists (fun m -> m = senderId))
+                                || (t.LocalTrackId |> Option.exists (fun tid -> tid = senderId)))
+                        let targetMid = tOpt |> Option.bind (fun t -> t.Mid) |> Option.defaultValue senderId
+                        match tryGetProp pObj "encodings" with
+                        | Some (Json.Array (enc0 :: _)) ->
+                            let maxBrOpt = tryGetFloat enc0 "maxBitrate"
+                            let activeOpt = tryGetBool enc0 "active"
+                            for kv in localTracks do
+                                match kv.Value.AttachedPeers.TryGetValue(pcId) with
+                                | true, (_, m, _) when m = targetMid ->
+                                    match activeOpt with
+                                    | Some act -> kv.Value.Enabled <- act
+                                    | None -> ()
+                                    match maxBrOpt with
+                                    | Some bps when bps > 0.0 ->
+                                        let kbps = max 50 (min 10000 (int (bps / 1000.0)))
+                                        match kv.Value.VideoEncoders.TryGetValue(pcId) with
+                                        | true, enc -> enc.SetBitrate(kbps)
+                                        | _ -> ()
+                                    | _ -> ()
+                                | _ -> ()
+                        | _ -> ()
+                        Json.stringify (Json.Object [ "ok", jBool true; "params", pObj ])
+                    | _ ->
+                        jObj [ "ok", jBool false; "error", jStr "TypeError: setParameters requires params object" ]
+
+            | "setCodecPreferences" ->
+                match peerRec () with
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
+                | Some recd ->
+                    let mid = tryGetString root "mid" |> Option.defaultValue "0"
+                    match recd.Peer.GetTransceivers() |> List.tryFind (fun t -> t.Mid = Some mid) with
+                    | None -> jObj [ "ok", jBool false; "error", jStr $"NotFoundError: Transceiver '{mid}' not found" ]
+                    | Some t ->
+                        let available = if t.Kind = MediaKind.Audio then DefaultCodecs.audio else DefaultCodecs.video
+                        let resolved = ResizeArray<CodecCapability>()
+                        match tryGetProp root "codecs" with
+                        | Some (Json.Array reqCodecs) ->
+                            for item in reqCodecs do
+                                let mime = tryGetString item "mimeType" |> Option.defaultValue ""
+                                let name =
+                                    let slash = mime.IndexOf('/')
+                                    if slash >= 0 then mime.[slash + 1..] else mime
+                                let fmtp = tryGetString item "sdpFmtpLine"
+                                let matchOpt =
+                                    available
+                                    |> List.tryFind (fun c ->
+                                        c.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
+                                        && (match fmtp, c.Fmtp with
+                                            | Some f, Some cf -> cf.Equals(f, StringComparison.OrdinalIgnoreCase)
+                                            | None, _ -> true
+                                            | _ -> false))
+                                    |> Option.orElseWith (fun () ->
+                                        available |> List.tryFind (fun c -> c.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+                                match matchOpt with
+                                | Some cap ->
+                                    resolved.Add(cap)
+                                    // Keep associated RTX codec alongside preferred video codec when present.
+                                    match available |> List.tryFind (fun r -> r.AssociatedPt = Some cap.PayloadType) with
+                                    | Some rtx -> resolved.Add(rtx)
+                                    | None -> ()
+                                | None -> ()
+                        | _ -> ()
+                        let prefs = resolved |> Seq.distinctBy (fun c -> c.PayloadType) |> Seq.toList
+                        t.CodecPreferences <- prefs
+                        if t.Kind = MediaKind.Video && not (List.isEmpty prefs) then
+                            let newCodec = pickPreferredVideoCodec t
+                            for kv in localTracks do
+                                match kv.Value.AttachedPeers.TryGetValue(pcId) with
+                                | true, (p, m, oldCodec) when m = mid && oldCodec <> newCodec ->
+                                    kv.Value.AttachedPeers.[pcId] <- (p, m, newCodec)
+                                    match kv.Value.VideoEncoders.TryRemove(pcId) with
+                                    | true, stale -> try (stale :> IDisposable).Dispose() with _ -> ()
+                                    | _ -> ()
+                                | _ -> ()
+                        jObj [ "ok", jBool true; "mid", jStr mid; "count", jInt prefs.Length ]
+
+            | "stopTransceiver" ->
+                match peerRec () with
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
+                | Some recd ->
+                    let mid = tryGetString root "mid" |> Option.defaultValue "0"
+                    for kv in localTracks do
+                        match kv.Value.AttachedPeers.TryGetValue(pcId) with
+                        | true, (_, m, _) when m = mid ->
+                            kv.Value.AttachedPeers.TryRemove(pcId) |> ignore
+                            match kv.Value.VideoEncoders.TryRemove(pcId) with
+                            | true, enc -> try (enc :> IDisposable).Dispose() with _ -> ()
+                            | _ -> ()
+                        | _ -> ()
+                    match recd.Peer.StopTransceiver(mid) with
+                    | Ok () -> jObj [ "ok", jBool true; "mid", jStr mid ]
+                    | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
+
+            | "getCapabilities" ->
+                let kindStr = (tryGetString root "kind" |> Option.defaultValue "video").Trim().ToLowerInvariant()
+                let caps = if kindStr = "audio" then DefaultCodecs.audio else DefaultCodecs.video
+                let capKind = if kindStr = "audio" then "audio" else "video"
+                let codecsArr = Json.Array [ for c in caps -> codecCapabilityToJson capKind c ]
+                let extArr = Json.Array [ for (_, uri) in DefaultCodecs.extmaps -> Json.Object [ "uri", jStr uri ] ]
+                jObj [ "ok", jBool true; "codecs", codecsArr; "headerExtensions", extArr ]
+
+            | "getConfiguration" ->
+                match peerRec () with
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
+                | Some recd ->
+                    Json.stringify (Json.Object [ "ok", jBool true; "config", recd.ConfigJson ])
+
+            | "setConfiguration" ->
+                match peerRec () with
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
+                | Some recd ->
+                    match tryGetProp root "config" with
+                    | Some (Json.Object newFields as cfgObj) ->
+                        let merged =
+                            match recd.ConfigJson with
+                            | Json.Object oldFields ->
+                                let map = Dictionary<string, Json.JsonValue>(StringComparer.Ordinal)
+                                for (k, v) in oldFields do map.[k] <- v
+                                for (k, v) in newFields do map.[k] <- v
+                                Json.Object [ for kv in map -> kv.Key, kv.Value ]
+                            | _ -> cfgObj
+                        recd.ConfigJson <- merged
+                        Json.stringify (Json.Object [ "ok", jBool true; "config", merged ])
+                    | _ ->
+                        jObj [ "ok", jBool false; "error", jStr "TypeError: setConfiguration requires config object" ]
+
+            | "applyTrackConstraints" ->
+                let tid = tryGetString root "trackId" |> Option.defaultValue ""
+                let constraints = tryGetProp root "constraints" |> Option.defaultValue (Json.Object [])
+                match localTracks.TryGetValue(tid) with
+                | false, _ -> jObj [ "ok", jBool false; "error", jStr $"NotFoundError: Track '{tid}' not found" ]
+                | true, lt ->
+                    if lt.Kind = "video" then
+                        let newW = max 16 (min 3840 (tryGetConstraintInt constraints "width" lt.Width))
+                        let newH = max 16 (min 2160 (tryGetConstraintInt constraints "height" lt.Height))
+                        let newFps = max 1 (min 60 (tryGetConstraintInt constraints "frameRate" lt.Fps))
+                        let newDev =
+                            match tryGetConstraintString constraints "deviceId" with
+                            | Some d -> d
+                            | None -> lt.DeviceId
+                        let changed = (newW <> lt.Width) || (newH <> lt.Height) || (newFps <> lt.Fps) || (newDev <> lt.DeviceId)
+                        lt.Width <- newW
+                        lt.Height <- newH
+                        lt.Fps <- newFps
+                        lt.DeviceId <- newDev
+                        if changed && lt.Camera.IsSome then
+                            match lt.Camera with
+                            | Some c -> try (c :> IDisposable).Dispose() with _ -> ()
+                            | None -> ()
+                            lt.Camera <- None
+                            for kv in lt.VideoEncoders do
+                                try (kv.Value :> IDisposable).Dispose() with _ -> ()
+                            lt.VideoEncoders.Clear()
+                            startLocalVideoLoop lt
+                        let settings =
+                            Json.Object [
+                                "width", jInt lt.Width
+                                "height", jInt lt.Height
+                                "frameRate", jInt lt.Fps
+                                "deviceId", jStr lt.DeviceId
+                            ]
+                        Json.stringify (Json.Object [ "ok", jBool true; "settings", settings ])
+                    else
+                        let newAec = tryGetConstraintBool constraints "echoCancellation" lt.EchoCancellation
+                        let newNs = tryGetConstraintBool constraints "noiseSuppression" lt.NoiseSuppression
+                        let newAgc = tryGetConstraintBool constraints "autoGainControl" lt.AutoGainControl
+                        let newDev =
+                            match tryGetConstraintString constraints "deviceId" with
+                            | Some d -> d
+                            | None -> lt.DeviceId
+                        lt.EchoCancellation <- newAec
+                        lt.NoiseSuppression <- newNs
+                        lt.AutoGainControl <- newAgc
+                        lt.DeviceId <- newDev
+                        audioPreprocessor.AecEnabled <- newAec
+                        audioPreprocessor.NsEnabled <- newNs
+                        audioPreprocessor.AgcEnabled <- newAgc
+                        let settings =
+                            Json.Object [
+                                "sampleRate", jInt 48000
+                                "channelCount", jInt 2
+                                "deviceId", jStr lt.DeviceId
+                                "echoCancellation", jBool newAec
+                                "noiseSuppression", jBool newNs
+                                "autoGainControl", jBool newAgc
+                            ]
+                        Json.stringify (Json.Object [ "ok", jBool true; "settings", settings ])
 
             | "getTransceivers" ->
                 match peerRec () with
@@ -1100,11 +1558,24 @@ type Session(?onReady: unit -> unit) =
                 let tracksOut = ResizeArray<Json.JsonValue>()
                 if wantVideo then
                     let tid = $"local-video-{Interlocked.Increment(&nextLocalId)}"
-                    let devId = if isDisplay then "display" elif not useSynthetic && not cams.IsEmpty then cams.[0].DeviceId else "synthetic-video"
+                    let videoConstraints = tryGetProp root "video" |> Option.defaultValue (Json.Bool true)
+                    let reqW = max 16 (min 3840 (tryGetConstraintInt videoConstraints "width" 640))
+                    let reqH = max 16 (min 2160 (tryGetConstraintInt videoConstraints "height" 480))
+                    let reqFps = max 1 (min 60 (tryGetConstraintInt videoConstraints "frameRate" 30))
+                    let reqDev = tryGetConstraintString videoConstraints "deviceId"
+                    let pickedCam =
+                        match reqDev with
+                        | Some d -> cams |> List.tryFind (fun c -> c.DeviceId = d) |> Option.orElse (List.tryHead cams)
+                        | None -> List.tryHead cams
+                    let devId =
+                        if isDisplay then "display"
+                        elif not useSynthetic && pickedCam.IsSome then pickedCam.Value.DeviceId
+                        else "synthetic-video"
                     let lt = {
                         TrackId = tid; StreamId = streamId; Kind = "video"; DeviceId = devId
-                        Width = 320; Height = 240; Fps = 15
-                        Synthetic = useSynthetic || (not isDisplay && cams.IsEmpty)
+                        Width = reqW; Height = reqH; Fps = reqFps
+                        EchoCancellation = false; NoiseSuppression = false; AutoGainControl = false
+                        Synthetic = useSynthetic || (not isDisplay && pickedCam.IsNone)
                         Screen = isDisplay; Enabled = true; Stopped = false
                         PreviewVideoSessionId = 0; PreviewNodeId = 0
                         AttachedPeers = ConcurrentDictionary()
@@ -1114,12 +1585,23 @@ type Session(?onReady: unit -> unit) =
                     localTracks.[tid] <- lt
                     if not (lt.Screen && not lt.Synthetic) then
                         () // starts lazily on bind or addTrack
-                    tracksOut.Add(Json.Object [ "id", jStr tid; "kind", jStr "video"; "label", jStr (if isDisplay then "Screen Capture" else "Camera"); "enabled", jBool true ])
+                    tracksOut.Add(Json.Object [
+                        "id", jStr tid; "kind", jStr "video"
+                        "label", jStr (if isDisplay then "Screen Capture" else (pickedCam |> Option.map (fun c -> c.Label) |> Option.defaultValue "Camera"))
+                        "enabled", jBool true
+                    ])
                 if wantAudio then
                     let tid = $"local-audio-{Interlocked.Increment(&nextLocalId)}"
+                    let audioConstraints = tryGetProp root "audio" |> Option.defaultValue (Json.Bool true)
+                    let reqDev = tryGetConstraintString audioConstraints "deviceId"
+                    let reqAec = tryGetConstraintBool audioConstraints "echoCancellation" true
+                    let reqNs = tryGetConstraintBool audioConstraints "noiseSuppression" true
+                    let reqAgc = tryGetConstraintBool audioConstraints "autoGainControl" true
+                    let devId = reqDev |> Option.defaultValue "default"
                     let lt = {
-                        TrackId = tid; StreamId = streamId; Kind = "audio"; DeviceId = "default"
+                        TrackId = tid; StreamId = streamId; Kind = "audio"; DeviceId = devId
                         Width = 0; Height = 0; Fps = 50
+                        EchoCancellation = reqAec; NoiseSuppression = reqNs; AutoGainControl = reqAgc
                         Synthetic = useSynthetic
                         Screen = false; Enabled = true; Stopped = false
                         PreviewVideoSessionId = 0; PreviewNodeId = 0

@@ -108,7 +108,7 @@ let createControlState width height = {
     DomRoot = None
     Stylesheet = Browser.CssParser.parse ""
     LayoutRoot = None
-    LayoutCache = Map.empty
+    LayoutCache = Browser.IncrementalLayout.emptyLayoutCache ()
     ContentCmds = []
     ContentHeight = 0.0
     ScrollY = 0.0
@@ -259,7 +259,7 @@ let private loadContent (state: ControlState) (baseUrl: string) (html: string) =
 
         state.DomRoot <- Some mutableRoot
         state.Stylesheet <- stylesheet
-        state.LayoutCache <- Map.empty
+        state.LayoutCache <- Browser.IncrementalLayout.emptyLayoutCache ()
         state.LayoutRoot <- None
         state.ScrollY <- 0.0
         state.ContentDirty <- true
@@ -436,7 +436,7 @@ let run (args: string[]) =
                         state.Width <- w
                         state.Height <- h
                         state.ContentDirty <- true
-                        state.LayoutCache <- Map.empty
+                        state.LayoutCache <- Browser.IncrementalLayout.emptyLayoutCache ()
                         respond "ok"
                     | _ -> respond "error invalid-dimensions"
                 else respond "error usage: resize <w> <h>"

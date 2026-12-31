@@ -323,6 +323,46 @@ type Frame =
       Ready: bool
       FiniteAnimationRemainingMs: int }
 
+/// Phase 2/3 zero-DrawOp frame metadata backed by a validated "DSL1" CmdBufSlice.
+type FrameMetadata =
+    { CmdBuf: Browser.VmWire.CmdBufSlice
+      OpsUnchanged: bool
+      ScrollX: float
+      ScrollY: float
+      ContentWidth: float
+      ContentHeight: float
+      Title: string
+      Background: Browser.DrawOp.Color
+      ScrollbarWidth: float
+      ScrollbarColor: (Browser.DrawOp.Color * Browser.DrawOp.Color) option
+      Ready: bool
+      FiniteAnimationRemainingMs: int }
+
+/// Decodes scalar FrameMetadata from a "DSL1" flat command buffer slot without allocating DrawOp.
+let decodeCmdBufFrameSlice (scrollX: float) (scrollY: float) (bytes: byte[]) (offset: int) (length: int) : Result<FrameMetadata, string> =
+    match Browser.VmWire.tryCreateCmdBufSlice bytes offset length with
+    | None -> Error "Invalid DSL1 CmdBuf slot header or section bounds"
+    | Some slice ->
+        let flags = slice.Flags
+        let scrollbarColor =
+            if (flags &&& Browser.VmWire.CmdBufFlagHasScrollbarColor) <> 0 then
+                Some (slice.ScrollbarThumb, slice.ScrollbarTrack)
+            else None
+        Ok {
+            CmdBuf = slice
+            OpsUnchanged = (flags &&& Browser.VmWire.CmdBufFlagOpsUnchanged) <> 0
+            ScrollX = scrollX
+            ScrollY = scrollY
+            ContentWidth = slice.ContentWidth
+            ContentHeight = slice.ContentHeight
+            Title = Browser.VmWire.cmdBufReadTitle slice
+            Background = slice.Background
+            ScrollbarWidth = slice.ScrollbarWidth
+            ScrollbarColor = scrollbarColor
+            Ready = (flags &&& Browser.VmWire.CmdBufFlagReady) <> 0
+            FiniteAnimationRemainingMs = slice.FiniteAnimRemainingMs
+        }
+
 let private readEnvelopeSlice (bytes: byte[]) (offset: int) (length: int) (readSuccess: Browser.VmWire.Reader -> 'T) : Result<'T, bool * string> =
     let endPos = offset + length
     let mutable position = offset
@@ -967,6 +1007,58 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                 { result with Navigate = None; Handled = true; LayoutDirty = true }
             | _ -> result
         | Error (_, why) -> failwithf "VM document input failed: %s" why
+
+    /// Warm-resets this document world via OpReset (15uy): clears per-document DOM/web-font/
+    /// paint/host state while keeping the active VM world and `DocumentRuntime.systemFaceCache` warm.
+    member _.Reset() : unit =
+        if disposed then invalidOp "VM document is disposed"
+        Document.Activate this
+        let response = Document.Call(this, fun w -> w.Byte (int Browser.VmWire.OpReset))
+        match Document.ReadEnvelope(this, response, ignore) with
+        | Ok () -> ()
+        | Error (_, why) -> failwithf "VM document reset failed: %s" why
+        for command in App.BrowserDomBridge.takeVmWindowCommands() do carriedCommands.Enqueue command
+        if nativeServices.IsSome then captureDiagnostics ()
+        let oldSession = session
+        let oldBridge = bridge
+        (oldSession :> IDisposable).Dispose()
+        nativeServices |> Option.iter (fun services -> services.ResetWorld())
+        region <- Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
+        let fresh =
+            match inputs with
+            | Some replay -> App.BrowserDomBridge.freshBridgeStateWithReplay replay
+            | None -> App.BrowserDomBridge.freshBridgeState()
+        bridge <- { fresh with NativeServices = nativeServices }
+        session <- makeSession bridge
+        App.BrowserDomBridge.clearCurrentRegion()
+        App.BrowserDomBridge.restoreBridgeState bridge
+        App.BrowserDomBridge.setCurrentRegion region
+        App.BrowserDomBridge.disposeBridgeState oldBridge
+        active <- Some this
+        lastOps <- []
+        refresh <- None
+        scriptContinuation <- false
+        carriedCommands.Clear()
+        carriedConsole.Clear()
+        carriedNetwork.Clear()
+
+    /// Warm-resets via OpReset (15uy) and opens a new HTML string document in the same VM world.
+    member this.ResetAndOpen(newUrl: string, html: string, width: float, height: float, scale: float, ?navigationType: int) : Result<unit, string> =
+        url <- newUrl
+        viewport <- width, height, scale
+        this.Reset()
+        let request = encodeOpenDocumentRequest url html width height scale
+        this.InitializeWithRequest(request, defaultArg navigationType 0)
+
+    /// Warm-resets via OpReset (15uy) and opens an encoded HTML document (OpOpenEncoded = 14uy)
+    /// in the same VM world, preserving `DocumentRuntime.systemFaceCache`.
+    member this.ResetAndOpenEncoded(newUrl: string, htmlBytes: byte[], htmlOffset: int, htmlEncoding: byte, htmlByteLen: int,
+                                    width: float, height: float, scale: float, ?navigationType: int) : Result<unit, string> =
+        url <- newUrl
+        viewport <- width, height, scale
+        this.Reset()
+        let request = encodeOpenDocumentRequestFromBytes url htmlBytes htmlOffset htmlEncoding htmlByteLen width height scale
+        this.InitializeWithRequest(request, defaultArg navigationType 0)
 
     member _.Dispose() =
         if not disposed then

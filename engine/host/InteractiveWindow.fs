@@ -120,7 +120,7 @@ let createState (html: string) (css: string) (width: int) (height: int) =
     let mutableRoot = fromDomNode factory dom
     let ctx = Units.Context.defaults
     let stats = createStats()
-    let (layoutBox, cache) = layoutRoot mutableRoot (float width) (float height) stylesheet ctx Map.empty stats
+    let (layoutBox, cache) = layoutRoot mutableRoot (float width) (float height) stylesheet ctx (emptyLayoutCache ()) stats
     let drawOps = Paint.paint layoutBox
 
     // Register all nodes once for hit testing

@@ -44,6 +44,31 @@ type private PaSampleSpec =
     val mutable Rate: uint32
     val mutable Channels: byte
 
+/// pa_buffer_attr: 5 x uint32 = 20 bytes on Linux x86_64.
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type private PaBufferAttr =
+    val mutable MaxLength: uint32
+    val mutable TLength: uint32
+    val mutable PreBuf: uint32
+    val mutable MinReq: uint32
+    val mutable FragSize: uint32
+
+let private makeLowLatencyAttr (frameSamples: int) (channels: int) (isRecord: bool) : PaBufferAttr =
+    let frameBytes = uint32 (max 640 (frameSamples * channels * 2))
+    let mutable a = PaBufferAttr()
+    a.MaxLength <- frameBytes * 4u
+    if isRecord then
+        a.TLength <- UInt32.MaxValue
+        a.PreBuf <- UInt32.MaxValue
+        a.MinReq <- UInt32.MaxValue
+        a.FragSize <- frameBytes // ~20ms capture fragment
+    else
+        a.TLength <- frameBytes  // ~20ms playback target latency
+        a.PreBuf <- UInt32.MaxValue
+        a.MinReq <- UInt32.MaxValue
+        a.FragSize <- UInt32.MaxValue
+    a
+
 module private NativeOpus =
     [<DllImport("libopus.so.0", CallingConvention = CallingConvention.Cdecl)>]
     extern nativeint opus_encoder_create(int fs, int channels, int application, int& error)
@@ -355,6 +380,7 @@ type AudioMixer(?sampleRate: int, ?channels: int, ?frameSamplesPerCh: int) =
     let mutable isNullSink = 0
     let mutable framesWritten = 0L
     let mutable disposed = false
+    let mutable onMixedFrame: (int16[] -> unit) option = None
 
     // Reusable scratch buffers for deterministic & background mixing
     let mutable accum = Array.zeroCreate<int32> (frameSamples * ch)
@@ -366,13 +392,23 @@ type AudioMixer(?sampleRate: int, ?channels: int, ?frameSamplesPerCh: int) =
             spec.Format <- PA_SAMPLE_S16LE
             spec.Rate <- uint32 fs
             spec.Channels <- byte ch
+            let attrArr = [| makeLowLatencyAttr frameSamples ch false |]
             let mutable err = 0
-            let h = NativePulse.pa_simple_new(0n, "browser-webrtc", PA_STREAM_PLAYBACK, 0n, "WebRTC Mixer", &spec, 0n, 0n, &err)
-            if h = 0n then
-                eprintfn "[LiveAudioEngine] Pulse/PipeWire unavailable (%s); using null/silent audio sink" (pulseError err)
-                0n
+            let pin = GCHandle.Alloc(attrArr, GCHandleType.Pinned)
+            let h =
+                try
+                    NativePulse.pa_simple_new(0n, "browser-webrtc", PA_STREAM_PLAYBACK, 0n, "WebRTC Mixer", &spec, 0n, pin.AddrOfPinnedObject(), &err)
+                finally
+                    pin.Free()
+            if h <> 0n then h
             else
-                h
+                err <- 0
+                let fallback = NativePulse.pa_simple_new(0n, "browser-webrtc", PA_STREAM_PLAYBACK, 0n, "WebRTC Mixer", &spec, 0n, 0n, &err)
+                if fallback = 0n then
+                    eprintfn "[LiveAudioEngine] Pulse/PipeWire unavailable (%s); using null/silent audio sink" (pulseError err)
+                    0n
+                else
+                    fallback
         with ex ->
             eprintfn "[LiveAudioEngine] Pulse/PipeWire init exception (%s); using null/silent audio sink" ex.Message
             0n
@@ -381,6 +417,10 @@ type AudioMixer(?sampleRate: int, ?channels: int, ?frameSamplesPerCh: int) =
     member _.Channels = ch
     member _.IsNullSink = Volatile.Read(&isNullSink) <> 0
     member _.FramesWritten = Interlocked.Read(&framesWritten)
+    /// Optional render reference hook (e.g. fed into AudioPreprocessor.FeedRenderReference for AEC).
+    member _.OnMixedFrame
+        with get () = onMixedFrame
+        and set (cb: (int16[] -> unit) option) = onMixedFrame <- cb
     member _.MasterVolume
         with get () = Volatile.Read(&masterVolume)
         and set (v: float32) = Volatile.Write(&masterVolume, max 0.0f (min 4.0f v))
@@ -458,6 +498,9 @@ type AudioMixer(?sampleRate: int, ?channels: int, ?frameSamplesPerCh: int) =
                     try
                         while Volatile.Read(&playbackRunning) <> 0 do
                             self.MixInto(outBuf, frameSamples) |> ignore
+                            match onMixedFrame with
+                            | Some cb -> try cb outBuf with _ -> ()
+                            | None -> ()
                             if pulseHandle <> 0n then
                                 let pin = GCHandle.Alloc(outBuf, GCHandleType.Pinned)
                                 try
@@ -495,6 +538,210 @@ type AudioMixer(?sampleRate: int, ?channels: int, ?frameSamplesPerCh: int) =
                 disposed <- true
                 self.StopPlayback()
                 lock tracksLock tracks.Clear
+
+// ============================================================================
+// In-process Audio Preprocessing (AEC3 Hook / NLMS AEC + HPF/NS + AGC)
+// ============================================================================
+
+/// Pluggable acoustic echo canceller interface (allows plugging in WebRTC AEC3 / SpeexDSP later).
+type IAcousticEchoCanceller =
+    abstract FeedRenderFrame: renderPcm: int16[] -> unit
+    abstract ProcessCaptureFrame: capturePcm: int16[] -> unit
+
+/// Basic double-talk-aware Normalized Least Mean Squares (NLMS) acoustic echo canceller
+/// used when no PipeWire echo-cancel source or external AEC3 library is active.
+type NlmsEchoCanceller(?filterLength: int, ?stepSize: float, ?channels: int) =
+    let ch = max 1 (defaultArg channels Channels)
+    let taps = max 32 (min 1024 (defaultArg filterLength 256))
+    let mu = max 0.01 (min 0.5 (defaultArg stepSize 0.12))
+    let eps = 1e-4
+    let sync = obj()
+    let weights = Array.zeroCreate<float> taps
+    let refRing = Array.zeroCreate<float> (taps * 4)
+    let mutable refWritePos = 0
+    let mutable refSamples = 0
+    let mutable refTail = Array.zeroCreate<float> taps
+
+    let writeRefSample (x: float) =
+        refRing.[refWritePos] <- x
+        refWritePos <- (refWritePos + 1) % refRing.Length
+        if refSamples < refRing.Length then refSamples <- refSamples + 1
+
+    let readRefSample (offsetFromWrite: int) : float =
+        let idx = (refWritePos - 1 - offsetFromWrite + refRing.Length * 2) % refRing.Length
+        refRing.[idx]
+
+    interface IAcousticEchoCanceller with
+        member _.FeedRenderFrame(renderPcm: int16[]) =
+            if not (isNull renderPcm) && renderPcm.Length > 0 then
+                lock sync (fun () ->
+                    let frames = renderPcm.Length / ch
+                    for i = 0 to frames - 1 do
+                        let mutable sum = 0.0
+                        for c = 0 to ch - 1 do
+                            sum <- sum + float renderPcm.[i * ch + c]
+                        writeRefSample ((sum / float ch) / 32768.0))
+
+        member _.ProcessCaptureFrame(capturePcm: int16[]) =
+            if not (isNull capturePcm) && capturePcm.Length > 0 then
+                lock sync (fun () ->
+                    if refSamples >= taps then
+                        let frames = capturePcm.Length / ch
+                        // Process oldest queued far-end window aligned to this capture frame.
+                        let mutable farEnergy = 0.0
+                        for k = 0 to taps - 1 do
+                            let r = readRefSample (frames + k)
+                            refTail.[k] <- r
+                            farEnergy <- farEnergy + r * r
+                        // Skip echo cancellation if speaker output is essentially silent.
+                        if farEnergy > 1e-5 then
+                            for i = 0 to frames - 1 do
+                                let xNew = readRefSample (frames - 1 - i)
+                                // Shift tapped delay line.
+                                for k = taps - 1 downto 1 do
+                                    refTail.[k] <- refTail.[k - 1]
+                                refTail.[0] <- xNew
+
+                                let mutable yHat = 0.0
+                                let mutable norm = eps
+                                for k = 0 to taps - 1 do
+                                    let xk = refTail.[k]
+                                    yHat <- yHat + weights.[k] * xk
+                                    norm <- norm + xk * xk
+
+                                let mutable nearSum = 0.0
+                                for c = 0 to ch - 1 do
+                                    nearSum <- nearSum + float capturePcm.[i * ch + c]
+                                let d = (nearSum / float ch) / 32768.0
+                                let e = d - yHat
+
+                                // Simple double-talk guard: only adapt when near-end isn't dominating far-end.
+                                if abs d <= 2.5 * sqrt (farEnergy / float taps) + 0.02 then
+                                    let scale = mu * e / norm
+                                    for k = 0 to taps - 1 do
+                                        weights.[k] <- max -2.0 (min 2.0 (weights.[k] + scale * refTail.[k]))
+
+                                for c = 0 to ch - 1 do
+                                    let orig = float capturePcm.[i * ch + c] / 32768.0
+                                    let canceled = orig - yHat
+                                    let clamped = int (Math.Round(max -1.0 (min 1.0 canceled) * 32767.0))
+                                    capturePcm.[i * ch + c] <- int16 (max (int Int16.MinValue) (min (int Int16.MaxValue) clamped)))
+
+/// In-process capture preprocessor: High-pass filter + AEC (NLMS or external AEC3 hook)
+/// + smooth Noise Gate / suppressor + AGC. Cleanly bypassed when PipeWire echo-cancel is active.
+type AudioPreprocessor(?sampleRate: int, ?channels: int, ?enableAec: bool, ?enableNs: bool, ?enableAgc: bool, ?customAec: IAcousticEchoCanceller) =
+    let fs = max 8000 (defaultArg sampleRate SampleRate)
+    let ch = max 1 (defaultArg channels Channels)
+    let sync = obj()
+    let mutable bypassed = false
+    let mutable aecEnabled = defaultArg enableAec true
+    let mutable nsEnabled = defaultArg enableNs true
+    let mutable agcEnabled = defaultArg enableAgc true
+    let aec : IAcousticEchoCanceller =
+        match customAec with
+        | Some custom -> custom
+        | None -> NlmsEchoCanceller(256, 0.12, ch) :> IAcousticEchoCanceller
+
+    // 1st-order ~80 Hz high-pass filter state per channel
+    let hpAlpha =
+        let rc = 1.0 / (2.0 * Math.PI * 80.0)
+        let dt = 1.0 / float fs
+        rc / (rc + dt)
+    let prevIn = Array.zeroCreate<float> ch
+    let prevOut = Array.zeroCreate<float> ch
+
+    // Noise gate envelope state
+    let mutable gateEnv = 0.0
+    let mutable gateGain = 1.0
+    let mutable noiseFloor = 120.0
+
+    // AGC envelope state (target ~-18 dBFS => ~4100 amplitude on int16 scale)
+    let mutable agcGain = 1.0
+    let targetRms = 4100.0
+
+    member _.Bypassed
+        with get () = Volatile.Read(&bypassed)
+        and set (v: bool) = Volatile.Write(&bypassed, v)
+
+    member _.AecEnabled
+        with get () = Volatile.Read(&aecEnabled)
+        and set (v: bool) = Volatile.Write(&aecEnabled, v)
+
+    member _.NsEnabled
+        with get () = Volatile.Read(&nsEnabled)
+        and set (v: bool) = Volatile.Write(&nsEnabled, v)
+
+    member _.AgcEnabled
+        with get () = Volatile.Read(&agcEnabled)
+        and set (v: bool) = Volatile.Write(&agcEnabled, v)
+
+    /// Feed mixed far-end speaker audio so the AEC can cancel acoustic feedback.
+    member _.FeedRenderReference(renderPcm: int16[]) =
+        if not (Volatile.Read(&bypassed)) && Volatile.Read(&aecEnabled) then
+            aec.FeedRenderFrame(renderPcm)
+
+    /// Process an interleaved int16 capture frame in place.
+    member _.ProcessCaptureFrame(pcm: int16[]) =
+        if isNull pcm || pcm.Length = 0 || Volatile.Read(&bypassed) then ()
+        else
+            let doAec = Volatile.Read(&aecEnabled)
+            let doNs = Volatile.Read(&nsEnabled)
+            let doAgc = Volatile.Read(&agcEnabled)
+            if doAec then
+                aec.ProcessCaptureFrame(pcm)
+
+            lock sync (fun () ->
+                let frames = pcm.Length / ch
+                // 1) High-pass filter (~80 Hz) removes DC offset & low rumble.
+                for i = 0 to frames - 1 do
+                    for c = 0 to ch - 1 do
+                        let idx = i * ch + c
+                        let x = float pcm.[idx]
+                        let y = hpAlpha * (prevOut.[c] + x - prevIn.[c])
+                        prevIn.[c] <- x
+                        prevOut.[c] <- y
+                        let clamped = max -32768.0 (min 32767.0 y)
+                        pcm.[idx] <- int16 (Math.Round(clamped))
+
+                // 2) Smooth noise gate / soft suppressor.
+                if doNs then
+                    let mutable sumSq = 0.0
+                    for i = 0 to pcm.Length - 1 do
+                        let s = float pcm.[i]
+                        sumSq <- sumSq + s * s
+                    let rms = sqrt (sumSq / float (max 1 pcm.Length))
+                    if rms < noiseFloor * 1.8 then
+                        noiseFloor <- noiseFloor * 0.98 + rms * 0.02
+                        noiseFloor <- max 40.0 (min 800.0 noiseFloor)
+                    gateEnv <- gateEnv * 0.8 + rms * 0.2
+                    let threshold = noiseFloor * 2.2
+                    let targetGain =
+                        if gateEnv < threshold then
+                            max 0.12 (gateEnv / max 1.0 threshold)
+                        else 1.0
+                    let step = (targetGain - gateGain) / float (max 1 frames)
+                    for i = 0 to frames - 1 do
+                        gateGain <- gateGain + step
+                        for c = 0 to ch - 1 do
+                            let idx = i * ch + c
+                            let s = float pcm.[idx] * gateGain
+                            pcm.[idx] <- int16 (Math.Round(max -32768.0 (min 32767.0 s)))
+
+                // 3) Automatic Gain Control (AGC) targeting ~-18 dBFS.
+                if doAgc then
+                    let mutable sumSq = 0.0
+                    for i = 0 to pcm.Length - 1 do
+                        let s = float pcm.[i]
+                        sumSq <- sumSq + s * s
+                    let rms = sqrt (sumSq / float (max 1 pcm.Length))
+                    if rms > noiseFloor * 2.5 then
+                        let desired = max 0.25 (min 6.0 (targetRms / max 1.0 rms))
+                        let coeff = if desired < agcGain then 0.25 else 0.05 // fast attack, slow release
+                        agcGain <- agcGain + coeff * (desired - agcGain)
+                    for i = 0 to pcm.Length - 1 do
+                        let s = float pcm.[i] * agcGain
+                        let clamped = max -32768.0 (min 32767.0 s)
+                        pcm.[i] <- int16 (Math.Round(clamped)))
 
 // ============================================================================
 // Microphone Capture + PipeWire Echo-Cancel Source Selection
@@ -564,6 +811,17 @@ module AudioSources =
             sources |> List.tryFind (fun s -> not s.IsMonitor))
         |> Option.map (fun s -> s.Name)
 
+    /// Returns true if the given source name matches a PipeWire/Pulse echo-cancel source.
+    let isEchoCancelSourceName (name: string option) : bool =
+        match name with
+        | None -> false
+        | Some n ->
+            let lower = n.ToLowerInvariant()
+            if lower.Contains("echo-cancel") || lower.Contains("echo_cancel") || lower.Contains("aec") then true
+            else
+                listAudioSources ()
+                |> List.exists (fun s -> s.Name = n && s.IsEchoCancel)
+
 /// Microphone capture stream trying pw-record first, then libpulse-simple record, degrading gracefully.
 type MicrophoneCapture(?sampleRate: int, ?channels: int, ?frameSamplesPerCh: int) =
     let fs = defaultArg sampleRate SampleRate
@@ -573,6 +831,7 @@ type MicrophoneCapture(?sampleRate: int, ?channels: int, ?frameSamplesPerCh: int
     let mutable running = false
     let mutable worker: Thread option = None
     let mutable pwProc: Process option = None
+    let mutable activePipeWireAec = false
 
     let findProgram (name: string) : string option =
         let path = Environment.GetEnvironmentVariable("PATH")
@@ -593,21 +852,33 @@ type MicrophoneCapture(?sampleRate: int, ?channels: int, ?frameSamplesPerCh: int
             match deviceName with
             | Some d when not (String.IsNullOrWhiteSpace(d)) -> devPtr <- Marshal.StringToHGlobalAnsi(d)
             | _ -> ()
+            let attrArr = [| makeLowLatencyAttr frameSamples ch true |]
             let mutable err = 0
-            let h = NativePulse.pa_simple_new(0n, "browser-webrtc", PA_STREAM_RECORD, devPtr, "WebRTC Mic", &spec, 0n, 0n, &err)
-            if h = 0n then
-                eprintfn "[LiveAudioEngine] Pulse/PipeWire mic unavailable: %s" (pulseError err)
-                0n
-            else h
+            let pin = GCHandle.Alloc(attrArr, GCHandleType.Pinned)
+            let h =
+                try
+                    NativePulse.pa_simple_new(0n, "browser-webrtc", PA_STREAM_RECORD, devPtr, "WebRTC Mic", &spec, 0n, pin.AddrOfPinnedObject(), &err)
+                finally
+                    pin.Free()
+            if h <> 0n then h
+            else
+                err <- 0
+                let fallback = NativePulse.pa_simple_new(0n, "browser-webrtc", PA_STREAM_RECORD, devPtr, "WebRTC Mic", &spec, 0n, 0n, &err)
+                if fallback = 0n then
+                    eprintfn "[LiveAudioEngine] Pulse/PipeWire mic unavailable: %s" (pulseError err)
+                    0n
+                else fallback
         with _ -> 0n
         |> fun h ->
             if devPtr <> 0n then Marshal.FreeHGlobal(devPtr)
             h
 
     member _.IsRunning = Volatile.Read(&running)
+    member _.IsPipeWireAecActive = Volatile.Read(&activePipeWireAec)
 
     /// Start capturing microphone audio. Returns true if a live capture backend started, false on headless fallback.
-    member self.Start(onFrame: int16[] -> unit, ?preferredSource: string, ?preferEchoCancel: bool) : bool =
+    /// When a PipeWire echo-cancel source is active, any provided `preprocessor` is cleanly bypassed.
+    member self.Start(onFrame: int16[] -> unit, ?preferredSource: string, ?preferEchoCancel: bool, ?preprocessor: AudioPreprocessor) : bool =
         lock sync (fun () ->
             if running then true
             else
@@ -617,7 +888,22 @@ type MicrophoneCapture(?sampleRate: int, ?channels: int, ?frameSamplesPerCh: int
                     | Some s when not (String.IsNullOrWhiteSpace(s)) -> Some s
                     | _ when useAec -> AudioSources.selectEchoCancelSource ()
                     | _ -> None
+                let isPwAec = useAec && AudioSources.isEchoCancelSourceName target
+                Volatile.Write(&activePipeWireAec, isPwAec)
+                let preproc =
+                    match preprocessor with
+                    | Some pp ->
+                        pp.Bypassed <- isPwAec
+                        Some pp
+                    | None when not isPwAec && useAec ->
+                        Some (AudioPreprocessor(fs, ch, enableAec = true, enableNs = true, enableAgc = true))
+                    | None -> None
                 let frameBytes = frameSamples * ch * 2
+                let emit (pcm: int16[]) =
+                    match preproc with
+                    | Some pp when not pp.Bypassed -> pp.ProcessCaptureFrame(pcm)
+                    | _ -> ()
+                    try onFrame pcm with _ -> ()
 
                 match findProgram "pw-record" with
                 | Some pw ->
@@ -626,6 +912,7 @@ type MicrophoneCapture(?sampleRate: int, ?channels: int, ?frameSamplesPerCh: int
                         psi.ArgumentList.Add("--rate"); psi.ArgumentList.Add(string fs)
                         psi.ArgumentList.Add("--channels"); psi.ArgumentList.Add(string ch)
                         psi.ArgumentList.Add("--format"); psi.ArgumentList.Add("s16")
+                        psi.ArgumentList.Add("--latency"); psi.ArgumentList.Add("20ms")
                         match target with
                         | Some t -> psi.ArgumentList.Add("--target"); psi.ArgumentList.Add(t)
                         | None -> ()
@@ -649,7 +936,7 @@ type MicrophoneCapture(?sampleRate: int, ?channels: int, ?frameSamplesPerCh: int
                                 else
                                     let pcm = Array.zeroCreate<int16> (frameSamples * ch)
                                     Buffer.BlockCopy(buf, 0, pcm, 0, frameBytes)
-                                    try onFrame pcm with _ -> ())
+                                    emit pcm)
                         th.IsBackground <- true
                         worker <- Some th
                         th.Start()
@@ -676,7 +963,7 @@ type MicrophoneCapture(?sampleRate: int, ?channels: int, ?frameSamplesPerCh: int
                                     if rc < 0 then running <- false
                                     else
                                         let copy = Array.copy pcm
-                                        try onFrame copy with _ -> ()
+                                        emit copy
                             finally
                                 try NativePulse.pa_simple_free(pulseHandle) with _ -> ())
                         th.IsBackground <- true

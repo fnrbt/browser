@@ -54,10 +54,11 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
              ?documentUrl: string, ?sessionStorage: App.IndexedDbHost.SessionStorage) =
     let gate = obj()
     let operationGate = obj()
+    let mutable activeDocumentUrl = documentUrl
     let mutable cancellation = new CancellationTokenSource()
     let mutable media = new App.DocumentMediaServices.Session()
     let createHost () =
-        let owner = new App.EngineVmHost.Session(media, ?inputs = inputs, ?onReady = onReady, ?documentUrl = documentUrl, cancellationToken = cancellation.Token, maxResourceFetches = 256, maxResourceBytes = int64 (MaxPayload - 4096))
+        let owner = new App.EngineVmHost.Session(media, ?inputs = inputs, ?onReady = onReady, ?documentUrl = activeDocumentUrl, cancellationToken = cancellation.Token, maxResourceFetches = 256, maxResourceBytes = int64 (MaxPayload - 4096))
         sessionStorage |> Option.iter (App.IndexedDbHost.bindSessionStorage owner)
         owner
     let mutable host = createHost ()
@@ -187,6 +188,12 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                             true)
                 disposeLease orphanLease
                 if ready then notify()), TaskContinuationOptions.ExecuteSynchronously) |> ignore)
+
+    /// Update the URL passed to future `EngineVmHost.Session` instances created by `ResetWorld` (op 11).
+    member _.SetDocumentUrl(url: string) =
+        lock operationGate (fun () ->
+            checkOpen()
+            activeDocumentUrl <- Some url)
 
     /// Optional external factory for broker op 12 lazy `memfd` SharedCanvasShm allocation.
     /// Returns `Some (shm, dupFdToSend)` when allocated via `EngineProcessTransport.SharedCanvasShm`.

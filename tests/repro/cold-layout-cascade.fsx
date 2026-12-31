@@ -17,8 +17,8 @@ let run optimize =
         let box, entries, _, _ = layoutInViewport d.Root w 120. d.Sheet ctx cache stats
         box, entries, stats.matchReuses
     let both () =
-        let first,cache,r1=pass 320. Map.empty
-        let second,_,r2=pass 305. (if optimize then cache else Map.empty)
+        let first,cache,r1=pass 320. (Browser.IncrementalLayout.emptyLayoutCache ())
+        let second,_,r2=pass 305. (if optimize then cache else Browser.IncrementalLayout.emptyLayoutCache ())
         first,r1,second,r2
     let first,r1,second,r2 = if optimize then withTextPreparation both else both ()
     let rec boxes (b:MLayoutBox) = seq {yield b;for c in b.children do yield! boxes c}

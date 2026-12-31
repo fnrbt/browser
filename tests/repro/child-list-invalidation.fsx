@@ -16,7 +16,7 @@ let compare (d: VmDocument.Document) label =
     d.TraceLayout<-Some trace.Add
     let incremental=VmDocument.layout d 320. 120.
     let counts=trace |> Seq.filter(fun s->s.StartsWith("end frame")) |> Seq.map(fun s->int(Regex.Match(s,@"boxes=(\d+)").Groups.[1].Value)) |> Seq.toList
-    d.TraceLayout<-None; d.Cache<-Map.empty; d.ScrollbarProbe<-None; d.Layout<-None
+    d.TraceLayout<-None; d.Cache<-Browser.IncrementalLayout.emptyLayoutCache (); d.ScrollbarProbe<-None; d.Layout<-None
     let cold=VmDocument.layout d 320. 120.
     let rec geometry (b:MLayoutBox) = seq { yield b.nodeId,b.x,b.y,b.width,b.height,b.computed; for c in b.children do yield! geometry c }
     if Seq.toList(geometry incremental) <> Seq.toList(geometry cold) || counts.Length<>2 then failwithf "%s: stale style or geometry, counts %A" label counts

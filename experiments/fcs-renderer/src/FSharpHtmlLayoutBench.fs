@@ -2746,7 +2746,7 @@ let private runHtmlLayoutWithStylesheet stylesheet html viewportWidth viewportHe
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     scoreBox layoutBox
     + int64 stats.layoutsComputed * 101L
@@ -2779,7 +2779,7 @@ let private runHtmlLayoutShallow html viewportWidth viewportHeight =
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     scoreRootBoxShallow layoutBox
     + int64 stats.layoutsComputed * 101L
@@ -2806,7 +2806,7 @@ let private runHtmlLayoutShallowParts html viewportWidth viewportHeight =
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     let identity = scoreRootBoxIdentity layoutBox
     let geometry = scoreRootBoxGeometry layoutBox
@@ -2834,7 +2834,7 @@ let private runHtmlLayoutRootGeometry html viewportWidth viewportHeight =
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     scoreRootBoxGeometry layoutBox
 
@@ -2859,7 +2859,7 @@ let private runHtmlLayoutRootGeometryComponents html viewportWidth viewportHeigh
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     scoreRootBoxGeometryComponents layoutBox
 
@@ -2884,7 +2884,7 @@ let private runHtmlLayoutRootUnoptimizedGeometryComponents html viewportWidth vi
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     scoreRootBoxGeometryComponents layoutBox
 
@@ -2911,7 +2911,7 @@ let private runHtmlLayoutFlowGeometryComponents html viewportWidth viewportHeigh
             Map.empty
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
             None
             (Some indexed)
@@ -2945,7 +2945,7 @@ let private runHtmlLayoutFlowChildrenSummary html viewportWidth viewportHeight =
             Map.empty
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
             None
             (Some indexed)
@@ -2981,7 +2981,7 @@ let private runHtmlLayoutFlowFirstChildGeometry html viewportWidth viewportHeigh
             Map.empty
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
             None
             (Some indexed)
@@ -3015,7 +3015,7 @@ let private runHtmlLayoutFlowSecondChildGeometry html viewportWidth viewportHeig
             Map.empty
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
             None
             (Some indexed)
@@ -3049,7 +3049,7 @@ let private runHtmlLayoutFlowSecondChildChildCount html viewportWidth viewportHe
             Map.empty
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
             None
             (Some indexed)
@@ -3083,7 +3083,7 @@ let private runHtmlLayoutFlowSecondChildFirstGrandchildGeometry html viewportWid
             Map.empty
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
             None
             (Some indexed)
@@ -3117,7 +3117,7 @@ let private runHtmlLayoutFlowSecondChildGrandchildSummary html viewportWidth vie
             Map.empty
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
             None
             (Some indexed)
@@ -3152,7 +3152,7 @@ let private runHtmlLayoutFlowSecondChildFirstGrandchildChildCount html viewportW
             Map.empty
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
             None
             (Some indexed)
@@ -3186,7 +3186,7 @@ let private runHtmlLayoutFlowSecondChildFirstGrandchildFirstChildGeometry html v
             Map.empty
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
             None
             (Some indexed)
@@ -3220,7 +3220,7 @@ let private runHtmlLayoutFlowSecondChildFirstGrandchildSecondChildGeometry html 
             Map.empty
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
             None
             (Some indexed)
@@ -3254,7 +3254,7 @@ let private runHtmlLayoutFlowSecondChildSecondGrandchildGeometry html viewportWi
             Map.empty
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
             None
             (Some indexed)
@@ -3288,7 +3288,7 @@ let private runHtmlLayoutFlowThenAbsGeometryComponents html viewportWidth viewpo
             Map.empty
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
             None
             (Some indexed)
@@ -3486,7 +3486,7 @@ let private runHtmlLayoutFirstChildShallow html viewportWidth viewportHeight =
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     match layoutBox.children with
     | [] -> 0L
@@ -3513,7 +3513,7 @@ let private runHtmlLayoutDirectChildrenShallow html viewportWidth viewportHeight
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     let rec loop index boxes =
         match boxes with
@@ -3543,7 +3543,7 @@ let private runHtmlLayoutOptimizedChildDepthDeltaPack html viewportWidth viewpor
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     let childDelta child =
         scoreBoxDepth 1 child - scoreRootBoxShallow child
@@ -3576,7 +3576,7 @@ let private runHtmlLayoutOptimizedSecondChildGrandchildScorePack html viewportWi
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     match layoutBox.children with
     | _ :: second :: _ ->
@@ -3612,7 +3612,7 @@ let private runHtmlLayoutOptimizedChildShallowDepthScorePack html viewportWidth 
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     match layoutBox.children with
     | first :: second :: _ ->
@@ -3645,7 +3645,7 @@ let private runHtmlLayoutDepth depth html viewportWidth viewportHeight =
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     scoreBoxDepth depth layoutBox
     + int64 stats.layoutsComputed * 101L
@@ -3731,7 +3731,7 @@ let private runHtmlLayoutDepth4FrontierIdentityPack html viewportWidth viewportH
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     collectDepthFrontierIdentity 3 layoutBox |> packDepthFrontierIdentity
 
@@ -3780,7 +3780,7 @@ let private runHtmlLayoutDepth4FrontierNodeIdPack html viewportWidth viewportHei
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     collectDepthFrontierNodeIdPack 3 layoutBox
 
@@ -3805,7 +3805,7 @@ let private runHtmlLayoutDepth4FrontierRootChildNodeIdPairPack html viewportWidt
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     match layoutBox.children with
     | first :: second :: _ ->
@@ -3837,7 +3837,7 @@ let private runHtmlLayoutDepth4FrontierSecondRootChildSplitPack html viewportWid
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     match layoutBox.children with
     | _ :: second :: _ ->
@@ -3877,7 +3877,7 @@ let private runHtmlLayoutDepth4FrontierSecondRootFirstChildSplitPack html viewpo
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     match layoutBox.children with
     | _ :: second :: _ ->
@@ -3921,7 +3921,7 @@ let private runHtmlLayoutDepth4FrontierSecondRootFirstChildDirectChildIdPack htm
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     match layoutBox.children with
     | _ :: secondRootChild :: _ ->
@@ -3969,7 +3969,7 @@ let private runHtmlLayoutDepth4FrontierSecondRootFirstChildFirstGrandchildDirect
             viewportHeight
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
     match layoutBox.children with
     | _ :: secondRootChild :: _ ->
@@ -4019,7 +4019,7 @@ let private runHtmlLayoutFlowSecondRootFirstChildFirstGrandchildDirectChildIdPac
             Map.empty
             stylesheet
             ctx
-            Map.empty
+            (IncrementalLayout.emptyLayoutCache ())
             stats
             None
             (Some indexed)

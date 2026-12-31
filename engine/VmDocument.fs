@@ -102,6 +102,7 @@ type StyleReadEntry = private {
 
 type ScrollbarProbeState = private {
     Published: IncrementalLayout.LayoutCache
+    PublishedVersion: int
     ProbeCache: IncrementalLayout.LayoutCache
     ProbeContents: IncrementalLayout.ContentsRelayout
     ScrollbarWidth: float
@@ -242,7 +243,7 @@ type Document = {
 }
 
 let private clearLayoutCache (doc: Document) =
-    doc.Cache <- Map.empty
+    doc.Cache <- IncrementalLayout.emptyLayoutCache ()
     doc.CacheContents <- Map.empty
     doc.CacheStyleSnapshot <- None
     doc.LastLayoutSnapshot <- None
@@ -255,15 +256,18 @@ let private clearLayoutCache (doc: Document) =
 
 let private evictNode (doc: Document) id =
     let published = doc.Cache
-    doc.Cache <- Map.remove id published
+    let prevVer = published.Version
+    IncrementalLayout.removeLayoutCache id doc.Cache
     doc.CacheContents <- Map.remove id doc.CacheContents
     doc.FlexMeasurements.Remove id |> ignore
     doc.FlexFinalMemo.Remove id |> ignore
     // Evict the same node at both widths, without discarding the probe's valid siblings.
     match doc.ScrollbarProbe with
-    | Some state when obj.ReferenceEquals(state.Published, published) ->
+    | Some state when obj.ReferenceEquals(state.Published, published) && state.PublishedVersion = prevVer ->
+        if not (obj.ReferenceEquals(state.ProbeCache, published)) then
+            IncrementalLayout.removeLayoutCache id state.ProbeCache
         doc.ScrollbarProbe <-
-            Some { state with Published = doc.Cache; ProbeCache = Map.remove id state.ProbeCache; ProbeContents = Map.remove id state.ProbeContents }
+            Some { state with Published = doc.Cache; PublishedVersion = doc.Cache.Version; ProbeContents = Map.remove id state.ProbeContents }
     | _ -> doc.ScrollbarProbe <- None
 
 let private attr name attrs = attrs |> List.tryPick (fun (k, v) -> if k = name then Some v else None)
@@ -796,7 +800,7 @@ let private childrenChanged (doc: Document) (parent: DomNode) added removed =
                     if MutableDom.isFragmentTarget node then setFragmentTarget doc None
                     doc.Nodes.Remove node.id |> ignore
                     evictNode doc node.id
-                    if not doc.Cache.IsEmpty || doc.ScrollbarProbe.IsSome then
+                    if doc.Cache.Entries.Count > 0 || doc.ScrollbarProbe.IsSome then
                         match node.shadowRoot with Some root -> evictSubtree doc root | None -> ()
                 match node.kind with
                 | ElementNode ("template", _, _, _) -> ()
@@ -821,7 +825,7 @@ let private childrenChanged (doc: Document) (parent: DomNode) added removed =
                     parent.children
                     |> List.tryFind (fun n -> match n.kind with ElementNode ("html", _, _, _) -> true | _ -> false)
                     |> Option.defaultValue parent
-    elif not removed.IsEmpty && (not doc.Cache.IsEmpty || doc.ScrollbarProbe.IsSome) && isConnected then
+    elif not removed.IsEmpty && (doc.Cache.Entries.Count > 0 || doc.ScrollbarProbe.IsSome) && isConnected then
         // Removed from a connected shadow tree: rendered, but never in the light-tree index.
         for node in removed do evictSubtree doc node
 
@@ -971,7 +975,7 @@ let private refreshResourcesCore (doc: Document) =
         if candidates.Count >= 2 then prefetchBatch ()
         let oldSheet = doc.Sheet
         let oldEntries = doc.StyleEntries
-        let hadCache = not doc.Cache.IsEmpty
+        let hadCache = doc.Cache.Entries.Count > 0
         let reusableEntries =
             if baseChanged then None
             else
@@ -1039,21 +1043,24 @@ let private refreshResourcesCore (doc: Document) =
         registerFonts doc doc.Sheet
         doc.OnFontSync |> Option.iter (fun sync -> sync ())
         let fullClear (clearReason: string) =
-            match doc.TraceLayout with Some trace -> trace ("evict stylesheet entries=" + string doc.Cache.Count + " reason=" + clearReason) | None -> ()
+            match doc.TraceLayout with Some trace -> trace ("evict stylesheet entries=" + string doc.Cache.Entries.Count + " reason=" + clearReason) | None -> ()
             doc.CachedCascades <- None
             clearLayoutCache doc
             doc.Layout <- None
         let rebindDocCaches () =
             let prevPublished = doc.Cache
+            let prevVer = prevPublished.Version
             doc.Cache <- IncrementalLayout.rebindCacheSheet oldSheet newSheet prevPublished
             doc.FlexMeasurements.Clear()
             doc.FlexFinalMemo.Clear()
             match doc.ScrollbarProbe with
-            | Some state when obj.ReferenceEquals(state.Published, prevPublished) ->
-                let probeCache' = IncrementalLayout.rebindCacheSheet oldSheet newSheet state.ProbeCache
-                doc.ScrollbarProbe <- Some { state with Published = doc.Cache; ProbeCache = probeCache' }
+            | Some state when obj.ReferenceEquals(state.Published, prevPublished) && state.PublishedVersion = prevVer ->
+                let probeCache' =
+                    if obj.ReferenceEquals(state.ProbeCache, prevPublished) then doc.Cache
+                    else IncrementalLayout.rebindCacheSheet oldSheet newSheet state.ProbeCache
+                doc.ScrollbarProbe <- Some { state with Published = doc.Cache; PublishedVersion = doc.Cache.Version; ProbeCache = probeCache' }
             | _ -> doc.ScrollbarProbe <- None
-        if hadCache && not doc.Cache.IsEmpty && not baseChanged then
+        if hadCache && doc.Cache.Entries.Count > 0 && not baseChanged then
             let slotKeyOf (id, _, isLink, media, _, _) = (id, isLink, media)
             let oldBySlot = Dictionary<int * bool * string option, string * CssParser.StyleSheet>()
             let newBySlot = Dictionary<int * bool * string option, string * CssParser.StyleSheet>()
@@ -1206,7 +1213,7 @@ let private refreshResourcesCore (doc: Document) =
                     let deltaRules = List.ofSeq deltaRulesBuf
                     if deltaRules.IsEmpty then
                         rebindDocCaches ()
-                        match doc.TraceLayout with Some trace -> trace ("evict stylesheet-noop entries=" + string doc.Cache.Count) | None -> ()
+                        match doc.TraceLayout with Some trace -> trace ("evict stylesheet-noop entries=" + string doc.Cache.Entries.Count) | None -> ()
                         doc.Layout <- None
                         doc.LastStyleRead <- None
                         doc.InvalidationVersion <- doc.InvalidationVersion + 1
@@ -1241,12 +1248,12 @@ let private refreshResourcesCore (doc: Document) =
                                 doc.CacheStyleSnapshot <- None
                                 doc.InvalidationVersion <- doc.InvalidationVersion + 1
                                 match doc.TraceLayout with
-                                | Some trace -> trace (sprintf "evict stylesheet-incremental matched=%d subtree=%d moved=%d rules=%d entries=%d" selfNodes.Count subtreeNodes.Count movedSlots.Count deltaRules.Length doc.Cache.Count)
+                                | Some trace -> trace (sprintf "evict stylesheet-incremental matched=%d subtree=%d moved=%d rules=%d entries=%d" selfNodes.Count subtreeNodes.Count movedSlots.Count deltaRules.Length doc.Cache.Entries.Count)
                                 | None -> ()
                             else fullClear (sprintf "matched=%d" totalAffected)
                         | Error why -> fullClear (sprintf "delta-unsafe(%d:%s)" deltaRules.Length why)
             else fullClear "duplicate-slots"
-        else fullClear (if not hadCache || doc.Cache.IsEmpty then "empty" else "base-changed")
+        else fullClear (if not hadCache || doc.Cache.Entries.Count = 0 then "empty" else "base-changed")
         if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "stylesheet"
     let mutable preloadPending = false
     if doc.ResourcesDirty || baseChanged || doc.PendingStyles then
@@ -1371,7 +1378,7 @@ let private presentationalLayoutAttrs =
         System.StringComparer.Ordinal)
 
 let private attrAffectsLayout (doc: Document) (node: DomNode) (key: string) : bool =
-    if node.namespaceKind <> Dom.HTML || doc.ResourcesDirty || doc.PendingStyles || doc.Cache.IsEmpty then
+    if node.namespaceKind <> Dom.HTML || doc.ResourcesDirty || doc.PendingStyles || doc.Cache.Entries.Count = 0 then
         true
     else
         let lower = key.ToLowerInvariant()
@@ -1414,7 +1421,7 @@ let create (host: Host) url html : Result<Document, string> =
         Refresh = None; Iframes = Map.empty; Resources = resources; Canvases = canvases; Fonts = Fonts.create ()
         WebFontFaces = Dictionary(); PendingWebFonts = HashSet(); PendingFonts = false; OnFontSync = None; Operations = None
         CurrentScript = None; ReadyState = "loading"
-        Cache = Map.empty; CacheContents = Map.empty; StyleCache = None; StyleCacheSheet = None; CachedCascades = None; CacheStyleSnapshot = None; LastLayoutSnapshot = None
+        Cache = IncrementalLayout.emptyLayoutCache (); CacheContents = Map.empty; StyleCache = None; StyleCacheSheet = None; CachedCascades = None; CacheStyleSnapshot = None; LastLayoutSnapshot = None
         TextPrepCache = IncrementalLayout.createTextPreparationCache ()
         FlexMeasurements = Dictionary()
         FlexFinalMemo = Dictionary()
@@ -1573,7 +1580,7 @@ let scriptAttached (doc: Document) (executeInline: string -> bool) (node: DomNod
 /// Resource delivery itself does not change the DOM or require another resource refresh.
 let invalidateResourceLayout (doc: Document) =
     if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "resource"
-    match doc.TraceLayout with Some trace -> trace ("evict resource entries=" + string doc.Cache.Count) | None -> ()
+    match doc.TraceLayout with Some trace -> trace ("evict resource entries=" + string doc.Cache.Entries.Count) | None -> ()
     doc.Layout <- None
     clearLayoutCache doc
 
@@ -1583,7 +1590,7 @@ let invalidateResourceLayout (doc: Document) =
 /// entry and CSS cascade does not depend on loaded font bytes.
 let invalidateFontLayout (doc: Document) =
     if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "font"
-    match doc.TraceLayout with Some trace -> trace ("evict font (selective) entries=" + string doc.Cache.Count) | None -> ()
+    match doc.TraceLayout with Some trace -> trace ("evict font (selective) entries=" + string doc.Cache.Entries.Count) | None -> ()
     doc.Layout <- None
     doc.PrevLayout <- None
     doc.ClientBoxes <- None
@@ -1680,17 +1687,16 @@ let invalidateIntrinsicImageLayout (doc: Document) (ids: HashSet<int>) : bool =
         if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "image"
         match doc.TraceLayout with Some trace -> trace ("evict image ids=" + string ids.Count) | None -> ()
         let published = doc.Cache
-        let mutable nextCache = published
+        let prevVer = published.Version
         for id in ids do
-            nextCache <- Map.remove id nextCache
+            IncrementalLayout.removeLayoutCache id published
             doc.FlexMeasurements.Remove id |> ignore
             doc.FlexFinalMemo.Remove id |> ignore
-        doc.Cache <- nextCache
         match doc.ScrollbarProbe with
-        | Some state when obj.ReferenceEquals(state.Published, published) ->
-            let mutable nextProbe = state.ProbeCache
-            for id in ids do nextProbe <- Map.remove id nextProbe
-            doc.ScrollbarProbe <- Some { state with Published = nextCache; ProbeCache = nextProbe }
+        | Some state when obj.ReferenceEquals(state.Published, published) && state.PublishedVersion = prevVer ->
+            if not (obj.ReferenceEquals(state.ProbeCache, published)) then
+                for id in ids do IncrementalLayout.removeLayoutCache id state.ProbeCache
+            doc.ScrollbarProbe <- Some { state with Published = published; PublishedVersion = published.Version }
         | _ -> doc.ScrollbarProbe <- None
         true
     else
@@ -2084,19 +2090,19 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
         doc.LastScrollbarBottom <- 0.0
     let pairedState =
         match doc.ScrollbarProbe with
-        | Some state when obj.ReferenceEquals(doc.Cache, state.Published) -> Some state
+        | Some state when obj.ReferenceEquals(doc.Cache, state.Published) && doc.Cache.Version = state.PublishedVersion -> Some state
         | _ -> None
     let probeCache, probeContents, paired =
         match pairedState with
         | Some state -> state.ProbeCache, state.ProbeContents, true
-        | None when doc.Cache.IsEmpty ->
+        | None when doc.Cache.Entries.Count = 0 ->
             doc.SelectiveImageUnsafe <- false
             doc.Cache, Map.empty, false
         | None -> doc.Cache, doc.CacheContents, false
     let ctx = { Units.Context.defaults with ViewportWidth = width; ViewportHeight = height; QuirksMode = doc.QuirksMode; ScrollX = doc.ScrollX; ScrollY = doc.ScrollY }
     let mediaEnv = Cascade.getMediaEnvironment ()
     let paintPatched =
-        if not (doc.Root.dirty || doc.Root.subtreeDirty) || doc.Cache.IsEmpty || doc.HasScrollStateContainers
+        if not (doc.Root.dirty || doc.Root.subtreeDirty) || doc.Cache.Entries.Count = 0 || doc.HasScrollStateContainers
            || not doc.PendingImages.IsEmpty || doc.PendingFonts then None
         else
             match doc.PrevLayout, doc.LastLayoutSnapshot with
@@ -2124,11 +2130,11 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
                         doc.FlexMeasurements.Remove tid |> ignore
                         doc.FlexFinalMemo.Remove tid |> ignore
                     match doc.ScrollbarProbe with
-                    | Some state when obj.ReferenceEquals(state.Published, doc.Cache) -> ()
+                    | Some state when obj.ReferenceEquals(state.Published, doc.Cache) && state.PublishedVersion = doc.Cache.Version -> ()
                     | Some state ->
-                        let mutable nextProbe = state.ProbeCache
-                        for tid in touchedIds do nextProbe <- Map.remove tid nextProbe
-                        doc.ScrollbarProbe <- Some { state with Published = newCache; ProbeCache = nextProbe }
+                        if not (obj.ReferenceEquals(state.ProbeCache, newCache)) then
+                            for tid in touchedIds do IncrementalLayout.removeLayoutCache tid state.ProbeCache
+                        doc.ScrollbarProbe <- Some { state with Published = newCache; PublishedVersion = newCache.Version }
                     | None -> ()
                     IncrementalLayout.finishViewportLayout doc.Root
                     Some newRoot
@@ -2223,7 +2229,7 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
                 stats.styleWork <- Some (Cascade.createStyleCacheWork ())
                 stats.traceShadowSheet <- Some trace
                 trace ("begin " + reason + " change=" + doc.LastLayoutChange + " width=" + string available +
-                       " entries=" + string (Map.count cache) + " published=" + string doc.Cache.Count)
+                       " entries=" + string (cache: IncrementalLayout.LayoutCache).Entries.Count + " published=" + string doc.Cache.Entries.Count)
                 if reason <> "frame" then
                     // Emit partial counts before a page-script watchdog can interrupt the pass.
                     let counts = Dictionary<string, int>()
@@ -2346,7 +2352,8 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
                     if isPaired then IncrementalLayout.finishViewportLayout doc.Root
                     doc.ScrollbarProbe <- Some {
                         Published = narrowCache
-                        ProbeCache = Map.empty
+                        PublishedVersion = narrowCache.Version
+                        ProbeCache = IncrementalLayout.emptyLayoutCache ()
                         ProbeContents = Map.empty
                         ScrollbarWidth = hintSw
                         LastBottom = narrowBottom
@@ -2364,8 +2371,13 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
             | None ->
                 let fallbackProbeCache, fallbackProbeContents, fallbackPaired =
                     match pairedState with
-                    | Some state when state.ProbeCache.IsEmpty -> doc.Cache, doc.CacheContents, false
+                    | Some state when state.ProbeCache.Entries.Count = 0 -> doc.Cache, doc.CacheContents, false
                     | _ -> probeCache, probeContents, paired
+                let fallbackProbeCache =
+                    match attemptedNarrow with
+                    | Some (_, nc, _, _, _) when obj.ReferenceEquals(fallbackProbeCache, nc) ->
+                        IncrementalLayout.cloneLayoutCache fallbackProbeCache
+                    | _ -> fallbackProbeCache
                 let probePass =
                     if attemptedNarrow.IsSome && fallbackPaired then IncrementalLayout.ScrollbarCommit
                     elif fallbackPaired then IncrementalLayout.ScrollbarProbe
@@ -2377,9 +2389,13 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
                    width > html.style.ScrollbarWidth && firstBottom > height then
                     match doc.CaptureScrollbar, attemptedNarrow with
                     | None, Some (nb, nc, ncontents, sw, nbottom) when sw = html.style.ScrollbarWidth ->
+                        let probeForStore =
+                            if obj.ReferenceEquals(firstCache, nc) then IncrementalLayout.cloneLayoutCache firstCache
+                            else firstCache
                         doc.ScrollbarProbe <- Some {
                             Published = nc
-                            ProbeCache = firstCache
+                            PublishedVersion = nc.Version
+                            ProbeCache = probeForStore
                             ProbeContents = firstContents
                             ScrollbarWidth = sw
                             LastBottom = nbottom
@@ -2398,9 +2414,13 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
                         let work = doc.CaptureScrollbar |> Option.map (fun _ -> Dictionary<int,int>())
                         let (b, c, _, _), contents =
                             if fallbackPaired && attemptedNarrow.IsNone then
-                                runLayout work IncrementalLayout.ScrollbarCommit (width - html.style.ScrollbarWidth) doc.Cache doc.CacheContents
+                                let commitCache =
+                                    if obj.ReferenceEquals(doc.Cache, firstCache) then IncrementalLayout.cloneLayoutCache doc.Cache
+                                    else doc.Cache
+                                runLayout work IncrementalLayout.ScrollbarCommit (width - html.style.ScrollbarWidth) commitCache doc.CacheContents
                             else
-                                runLayout work IncrementalLayout.Standalone (width - html.style.ScrollbarWidth) firstCache firstContents
+                                let narrowInCache = IncrementalLayout.cloneLayoutCache firstCache
+                                runLayout work IncrementalLayout.Standalone (width - html.style.ScrollbarWidth) narrowInCache firstContents
                         match doc.CaptureScrollbar, work with
                         | Some capture, Some counts ->
                             doc.CaptureScrollbar <- None
@@ -2416,6 +2436,7 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
                         else
                             doc.ScrollbarProbe <- Some {
                                 Published = c
+                                PublishedVersion = c.Version
                                 ProbeCache = firstCache
                                 ProbeContents = firstContents
                                 ScrollbarWidth = html.style.ScrollbarWidth
@@ -2602,8 +2623,8 @@ let private observerBoxes (doc: Document) (ids: Set<int>) =
         let rec includeNode (node: DomNode) =
             if wanted.Add node.id then
                 // Flattened inlines borrow their children's and pseudo boxes.
-                match Map.tryFind node.id doc.Cache with
-                | Some entry when entry.box.style.Display = Style.Inline ->
+                match doc.Cache.Entries.TryGetValue node.id with
+                | true, entry when entry.box.style.Display = Style.Inline ->
                     wanted.Add (-node.id - 1000) |> ignore
                     wanted.Add (-node.id - 2000) |> ignore
                     for child in MutableDom.effectiveChildren node do includeNode child
@@ -2653,9 +2674,9 @@ let rec private fragmentsFor (doc: Document) (index: ClientBoxIndex) (node: DomN
         not hasOwnBox &&
         (match node.kind with
          | ElementNode _ ->
-             (match Map.tryFind node.id doc.Cache with
-              | Some entry -> entry.box.style.Display = Style.Inline
-              | None -> false)
+             (match doc.Cache.Entries.TryGetValue node.id with
+              | true, entry -> entry.box.style.Display = Style.Inline
+              | _ -> false)
          | _ -> false)
     if not flattenedInline then found
     else
@@ -2721,8 +2742,8 @@ let elementMetrics (doc: Document) (node: DomNode) : ElementMetrics option =
     if not (connected doc node) then None
     else
         let root = ensureLayout "geometry" doc
-        match fragmentsFor doc (clientBoxes doc root) node, Map.tryFind node.id doc.Cache with
-        | (true, entry), Some cached ->
+        match fragmentsFor doc (clientBoxes doc root) node, doc.Cache.Entries.TryGetValue node.id with
+        | (true, entry), (true, cached) ->
             let box = cached.box
             let b = entry.Bounds
             let bm = box.style.BoxModel
@@ -2759,7 +2780,7 @@ let elementMetrics (doc: Document) (node: DomNode) : ElementMetrics option =
                    ScrollContainer = scrollContainer && box.tag <> "html" && box.tag <> "body"
                    Position = box.style.Position
                    Inline = inlineBox }
-        | (true, entry), None ->
+        | (true, entry), (false, _) ->
             let b = entry.Bounds
             Some { X = b.x; Y = b.y; Width = b.width; Height = b.height
                    BorderLeft = 0.0; BorderTop = 0.0; BorderRight = 0.0; BorderBottom = 0.0
@@ -2804,6 +2825,7 @@ type private ReadStyleStep =
 type private ReadStyleMemo =
     { Doc: obj
       Cache: obj
+      CacheVersion: int
       Sheet: obj
       InvalidationVersion: int
       SelectorVersion: int
@@ -2823,6 +2845,7 @@ let private readStylesFor (doc: Document) (deep: bool) =
     match readStyleMemo with
     | Some m when obj.ReferenceEquals(m.Doc, doc)
                   && obj.ReferenceEquals(m.Cache, doc.Cache)
+                  && m.CacheVersion = doc.Cache.Version
                   && obj.ReferenceEquals(m.Sheet, doc.Sheet)
                   && m.InvalidationVersion = doc.InvalidationVersion
                   && m.SelectorVersion = state
@@ -2835,6 +2858,7 @@ let private readStylesFor (doc: Document) (deep: bool) =
         let memo =
             { Doc = box doc
               Cache = box doc.Cache
+              CacheVersion = doc.Cache.Version
               Sheet = box doc.Sheet
               InvalidationVersion = doc.InvalidationVersion
               SelectorVersion = state
@@ -2854,7 +2878,7 @@ let private styleForReadChecked (doc: Document) (indexed: Cascade.IndexedStylesh
     let mediaEnv = Cascade.getMediaEnvironment ()
     let cacheStyleValid =
         layoutCurrent
-        || (not doc.Cache.IsEmpty
+        || (doc.Cache.Entries.Count > 0
             && not doc.ResourcesDirty
             && not doc.PendingStyles
             && not (Cascade.stylesheetSelectorFeatures doc.Sheet).UsesStyleAttr
@@ -2966,7 +2990,10 @@ let private styleForReadChecked (doc: Document) (indexed: Cascade.IndexedStylesh
                       HasAncestorBloom = false; AncestorBloom0 = 0L; AncestorBloom1 = 0L; AncestorBloom2 = 0L; AncestorBloom3 = 0L }
                 let nextAncestorDirty = ancestorDirty || node.dirtyFlags <> 0
                 let cachedBox =
-                    if cacheStyleValid && not nextAncestorDirty then Map.tryFind node.id doc.Cache
+                    if cacheStyleValid && not nextAncestorDirty then
+                        match doc.Cache.Entries.TryGetValue node.id with
+                        | true, e -> Some e
+                        | _ -> None
                     else None
                 let computed, cachedStyle =
                     match cachedBox with
@@ -3003,7 +3030,7 @@ let private styleForReadChecked (doc: Document) (indexed: Cascade.IndexedStylesh
             let mutable cascades = 0
             for n in path do
                 d <- d || n.dirtyFlags <> 0
-                if not (cacheStyleValid && not d && Map.containsKey n.id doc.Cache) then
+                if not (cacheStyleValid && not d && doc.Cache.Entries.ContainsKey n.id) then
                     cascades <- cascades + 1
             trace ("style-read-path node=" + traceNode target + " cascades=" + string cascades)
         | None -> ()
@@ -3082,9 +3109,9 @@ let computedStyle (doc: Document) (node: DomNode) (property: string) =
             useUserAgentOrigin ()
             Cascade.indexStylesheetWithOriginsReused doc.Sheet Cascade.documentUaRuleCount Cascade.documentUserRuleCount
         let afterLayout () =
-            match Map.tryFind node.id doc.Cache with
-            | Some entry -> readLaidOutStyle name entry
-            | None -> Cascade.computedValueText (styleForRead doc (index ()) true node) name
+            match doc.Cache.Entries.TryGetValue node.id with
+            | true, entry -> readLaidOutStyle name entry
+            | _ -> Cascade.computedValueText (styleForRead doc (index ()) true node) name
         if layoutCurrent then afterLayout () else
         let flush () =
             ignore (ensureLayout (if doc.TraceLayout.IsSome then "computedStyle:" + property else "computedStyle") doc)
@@ -3593,8 +3620,8 @@ let private focusScrollTarget (doc: Document) (target: DomNode) : float option =
             let mutable cur = Some target
             while cur.IsSome && not isFixed do
                 let n = cur.Value
-                match Map.tryFind n.id doc.Cache with
-                | Some entry when entry.box.style.Position = Style.Fixed -> isFixed <- true
+                match doc.Cache.Entries.TryGetValue n.id with
+                | true, entry when entry.box.style.Position = Style.Fixed -> isFixed <- true
                 | _ -> ()
                 cur <- n.parent
             if isFixed then None
@@ -3730,8 +3757,8 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
             match current with
             | None -> false
             | Some (n: DomNode) ->
-                match Map.tryFind n.id doc.Cache with
-                | Some entry ->
+                match doc.Cache.Entries.TryGetValue n.id with
+                | true, entry ->
                     let box = entry.box
                     let horizontal = dx <> 0.0 && Style.userScrollable box.style.OverflowX
                     let vertical = dy <> 0.0 && Style.userScrollable box.style.OverflowY
@@ -3746,7 +3773,7 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
                             true
                         else scrollAncestor n.parent
                     else scrollAncestor n.parent
-                | None -> scrollAncestor n.parent
+                | _ -> scrollAncestor n.parent
         if dispatch (target node) None "wheel" true true then
             // The wheel listener can change which ancestor is scrollable.
             if doc.Root.subtreeDirty then ignore (ensureLayout "wheel default action" doc)
@@ -3922,10 +3949,10 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
             let rec collect (node: MutableDom.DomNode) =
                 if (MutableDom.getAttribute node "inert").IsSome then []
                 else
-                match Map.tryFind node.id doc.Cache with
-                | None -> []
-                | Some entry when entry.box.style.Display = Style.DisplayNone -> []
-                | Some entry ->
+                match doc.Cache.Entries.TryGetValue node.id with
+                | false, _ -> []
+                | true, entry when entry.box.style.Display = Style.DisplayNone -> []
+                | true, entry ->
                     let visibility = entry.box.style.Visibility
                     let visible = visibility <> Some Style.VisibilityHidden && visibility <> Some Style.VisibilityCollapse
                     let own = if visible && focusable node && not (inertUnder top node) && seen.Add node.id then [node] else []

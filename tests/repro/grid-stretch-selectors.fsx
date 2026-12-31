@@ -22,7 +22,7 @@ let run memoize =
     ResourceStore.install d.Resources; Fonts.install d.Fonts
     let ctx = { Units.Context.defaults with ViewportWidth=320.; ViewportHeight=120. }
     let memo = if memoize then Some(layoutSelectors()) else None
-    let mutable cache = Map.empty
+    let mutable cache = Browser.IncrementalLayout.emptyLayoutCache ()
     for width in [320.;305.] do
         let stats = createStats()
         stats.selectors <- memo

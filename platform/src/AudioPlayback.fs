@@ -38,13 +38,22 @@ type private PaSampleSpec =
     val mutable Rate: uint32
     val mutable Channels: byte
 
+/// pa_buffer_attr: 5 x uint32 = 20 bytes on Linux x86_64.
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type private PaBufferAttr =
+    val mutable MaxLength: uint32
+    val mutable TLength: uint32
+    val mutable PreBuf: uint32
+    val mutable MinReq: uint32
+    val mutable FragSize: uint32
+
 // ============================================================================
 // P/Invoke declarations (libpulse-simple)
 // ============================================================================
 
 module private Native =
     /// pa_simple_new(server, name, dir, dev, stream_name, &spec, channel_map, attr, &error)
-    /// server = null (default), dev = null (default sink), channel_map = null, attr = null
+    /// server = null (default), dev = null (default sink), channel_map = null, attr = null or &PaBufferAttr
     [<DllImport("libpulse-simple.so.0", CallingConvention = CallingConvention.Cdecl)>]
     extern nativeint pa_simple_new(nativeint server, string name, int dir,
                                    nativeint dev, string streamName,
@@ -83,35 +92,71 @@ let private pulseError (code: int) : string =
 // Public API
 // ============================================================================
 
-/// Open a PulseAudio playback stream for 48kHz stereo S16LE.
-/// Returns the pa_simple handle (nativeint), or 0n on failure.
-let openPlayback () : nativeint =
+/// Open a PulseAudio playback stream for 48kHz stereo S16LE with a target buffer latency (ms).
+/// Defaults to 20ms real-time voice latency; falls back to Pulse defaults if rejected.
+let openPlaybackWithLatency (targetLatencyMs: int) : nativeint =
     try
         let mutable spec = PaSampleSpec()
         spec.Format <- PA_SAMPLE_S16LE
         spec.Rate <- uint32 SAMPLE_RATE
         spec.Channels <- byte CHANNELS
 
-        let mutable err = 0
-        let handle = Native.pa_simple_new(
-            0n,                     // server = null (default)
-            "browser-webrtc",       // application name
-            PA_STREAM_PLAYBACK,     // direction
-            0n,                     // device = null (default sink)
-            "WebRTC Audio",         // stream name
-            &spec,
-            0n,                     // channel map = null (default)
-            0n,                     // buffer attributes = null (default)
-            &err)
+        let latencyMs = max 10 (min 200 targetLatencyMs)
+        let bytesPerMs = SAMPLE_RATE * CHANNELS * BYTES_PER_SAMPLE / 1000
+        let targetBytes = uint32 (bytesPerMs * latencyMs)
+        let mutAttr = Array.create 1 (
+            let mutable a = PaBufferAttr()
+            a.MaxLength <- targetBytes * 4u
+            a.TLength <- targetBytes
+            a.PreBuf <- UInt32.MaxValue
+            a.MinReq <- UInt32.MaxValue
+            a.FragSize <- UInt32.MaxValue
+            a)
 
-        if handle = 0n then
-            eprintfn "[audio] pa_simple_new failed: %s" (pulseError err)
-            0n
+        let mutable err = 0
+        let pin = GCHandle.Alloc(mutAttr, GCHandleType.Pinned)
+        let handle =
+            try
+                Native.pa_simple_new(
+                    0n,
+                    "browser-webrtc",
+                    PA_STREAM_PLAYBACK,
+                    0n,
+                    "WebRTC Audio",
+                    &spec,
+                    0n,
+                    pin.AddrOfPinnedObject(),
+                    &err)
+            finally
+                pin.Free()
+
+        if handle <> 0n then handle
         else
-            handle
+            err <- 0
+            let fallback =
+                Native.pa_simple_new(
+                    0n,
+                    "browser-webrtc",
+                    PA_STREAM_PLAYBACK,
+                    0n,
+                    "WebRTC Audio",
+                    &spec,
+                    0n,
+                    0n,
+                    &err)
+            if fallback = 0n then
+                eprintfn "[audio] pa_simple_new failed: %s" (pulseError err)
+                0n
+            else
+                fallback
     with ex ->
         eprintfn "[audio] openPlayback exception: %s" ex.Message
         0n
+
+/// Open a PulseAudio playback stream for 48kHz stereo S16LE tuned for low-latency (~20ms) voice.
+/// Returns the pa_simple handle (nativeint), or 0n on failure.
+let openPlayback () : nativeint =
+    openPlaybackWithLatency 20
 
 /// Write interleaved int16 PCM samples to the playback stream.
 ///

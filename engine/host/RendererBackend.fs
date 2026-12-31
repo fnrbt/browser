@@ -1527,3 +1527,918 @@ and translateAt (scrollX: float) (scrollY: float) (ops: DrawOp list) : Rbt.Rende
 
 and translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
     translateAt 0.0 0.0 ops
+
+// ============================================================================
+// Phase 2: Zero-DrawOp direct translator from "DSL1" CmdBufSlice -> ScrollableCmds
+// ============================================================================
+
+let private cbToFillRule (flags: int) : R.FillRule =
+    if (flags &&& 1) = 0 then R.NonZero else R.EvenOdd
+
+let private cbToColor (c: DrawOp.Color) : R.Color =
+    R.Color.rgba c.R c.G c.B c.A
+
+let private cbToFilter (tag: int) (v: float) : R.Filter =
+    match tag with
+    | 0 -> R.Grayscale (float v)
+    | 1 -> R.Sepia (float v)
+    | 2 -> R.Brightness (float v)
+    | 3 -> R.Contrast (float v)
+    | 4 -> R.Saturate (float v)
+    | 5 -> R.Invert (float v)
+    | 6 -> R.OpacityFilter (float v)
+    | 7 -> R.Blur (int v)
+    | 8 -> R.HueRotate (float v)
+    | _ -> failwithf "Invalid CmdBuf filter tag %d" tag
+
+let private cbReadGradientStops (opacity: float) (buf: Browser.VmWire.CmdBufSlice) (auxOff: int) (count: int) : R.GradientStop list =
+    if count <= 0 then []
+    else
+        let b = Browser.VmWire.cmdBufAuxBase buf auxOff (count * 16)
+        let mutable acc = []
+        for i = count - 1 downto 0 do
+            let p = b + i * 16
+            let off = Browser.VmWire.cmdBufReadAuxFloat buf p
+            let rgba = Browser.VmWire.cmdBufReadAuxUInt32 buf (p + 8)
+            let c =
+                R.Color.rgba
+                    (byte (rgba &&& 255u))
+                    (byte ((rgba >>> 8) &&& 255u))
+                    (byte ((rgba >>> 16) &&& 255u))
+                    (byte ((rgba >>> 24) &&& 255u))
+            acc <- { R.Offset = off; R.StopColor = applyOpacity opacity c } :: acc
+        acc
+
+let private cbReadFilters (buf: Browser.VmWire.CmdBufSlice) (auxOff: int) (count: int) : R.Filter list =
+    if count <= 0 then []
+    else
+        let b = Browser.VmWire.cmdBufAuxBase buf auxOff (count * 16)
+        let mutable acc = []
+        for i = count - 1 downto 0 do
+            let p = b + i * 16
+            let tag = Browser.VmWire.cmdBufReadAuxByte buf p
+            let v = Browser.VmWire.cmdBufReadAuxFloat buf (p + 8)
+            acc <- cbToFilter tag v :: acc
+        acc
+
+let private cbReadDashArray (buf: Browser.VmWire.CmdBufSlice) (auxOff: int) (count: int) : float<R.px> list =
+    if count <= 0 then []
+    else
+        let b = Browser.VmWire.cmdBufAuxBase buf auxOff (count * 8)
+        let mutable acc = []
+        for i = count - 1 downto 0 do
+            acc <- (Browser.VmWire.cmdBufReadAuxFloat buf (b + i * 8)) * 1.0<R.px> :: acc
+        acc
+
+let private cbReadFamilies (buf: Browser.VmWire.CmdBufSlice) (auxOff: int) (count: int) : string list =
+    if count <= 0 then []
+    else
+        let b = Browser.VmWire.cmdBufAuxBase buf auxOff (count * 4)
+        let mutable acc = []
+        for i = count - 1 downto 0 do
+            acc <- Browser.VmWire.cmdBufReadString buf (Browser.VmWire.cmdBufReadAuxInt buf (b + i * 4)) :: acc
+        acc
+
+let private cbPointsToPath (buf: Browser.VmWire.CmdBufSlice) (auxOff: int) (count: int) (close: bool) : R.PathSeg list =
+    if count <= 0 then []
+    else
+        let b = Browser.VmWire.cmdBufAuxBase buf auxOff (count * 16)
+        let mutable acc = if close then [ R.Close ] else []
+        for i = count - 1 downto 1 do
+            let p = b + i * 16
+            let px = Browser.VmWire.cmdBufReadAuxFloat buf p
+            let py = Browser.VmWire.cmdBufReadAuxFloat buf (p + 8)
+            acc <- R.LineTo(R.vec2 px py) :: acc
+        let x0 = Browser.VmWire.cmdBufReadAuxFloat buf b
+        let y0 = Browser.VmWire.cmdBufReadAuxFloat buf (b + 8)
+        R.MoveTo(R.vec2 x0 y0) :: acc
+
+let private cbMaterializeGlyphArrays (buf: Browser.VmWire.CmdBufSlice) (glyphOff: int) : uint16[] * (float * float)[] =
+    let idsSpan = Browser.VmWire.cmdBufReadGlyphIds buf glyphOff
+    let posSpan = Browser.VmWire.cmdBufReadGlyphPosXY buf glyphOff
+    let count = idsSpan.Length
+    if count = 0 then [||], [||]
+    else
+        let ids = Array.zeroCreate<uint16> count
+        let pos = Array.zeroCreate<float * float> count
+        for i = 0 to count - 1 do
+            ids.[i] <- idsSpan.[i]
+            pos.[i] <- (posSpan.[i * 2], posSpan.[i * 2 + 1])
+        ids, pos
+
+let rec private translateCmdBufRange
+    (zoom: float)
+    (buf: Browser.VmWire.CmdBufSlice)
+    (resolveImage: int -> obj)
+    (startPos: int)
+    (endPos: int)
+    (depth: int) : ScrollableCmds =
+    if depth >= 128 then failwith "CmdBuf nesting limit exceeded"
+    let mutable state = createState()
+    let mutable stateShared = false
+    let inline ensureWritableState () =
+        if stateShared then
+            state <- copyState state
+            stateShared <- false
+    let mutable cmds = newBuffer()
+    let mutable scopes : CommandScope list = []
+    let mutable currentLinear = R.Matrix3x2.identity
+    let mutable nonAxisAlignedDepth = 0
+    let mutable lastGlyphFace = -1
+    let mutable lastGlyphWeight = -1
+    let mutable lastGlyphSize = System.Double.NaN
+    let mutable lastGlyphVarInfo : (float * (int -> R.PathSeg list)) option = None
+    let mutable lastFontFace = -1
+    let mutable lastFontData = Unchecked.defaultof<_>
+    let mutable hasImages = false
+    let perFramePathCache = System.Collections.Generic.Dictionary<int, R.PathSeg list * (float * float * float * float) option>()
+
+    let inline getPathWithBounds (pathOff: int) =
+        match perFramePathCache.TryGetValue pathOff with
+        | true, cached -> cached
+        | _ ->
+            let pathData = Browser.VmWire.cmdBufReadPath buf pathOff
+            let entry = parseSvgPathWithBounds pathData
+            perFramePathCache.[pathOff] <- entry
+            entry
+
+    let inline getPath (pathOff: int) = fst (getPathWithBounds pathOff)
+
+    let push scope =
+        scopes <- scope :: scopes
+        cmds <- newBuffer()
+
+    let transform matrix =
+        if matrix <> R.Matrix3x2.identity then
+            match scopes with
+            | TransformGroup (prior, parent, savedLinear, savedNonAxis) :: rest when bufferIsEmpty cmds ->
+                let combined = R.Matrix3x2.multiply matrix prior
+                scopes <- TransformGroup (combined, parent, savedLinear, savedNonAxis) :: rest
+                currentLinear <- R.Matrix3x2.multiply combined savedLinear
+                nonAxisAlignedDepth <- savedNonAxis + (if combined.M12 <> 0.0 || combined.M21 <> 0.0 then 1 else 0)
+            | _ ->
+                let savedLinear = currentLinear
+                let savedNonAxis = nonAxisAlignedDepth
+                currentLinear <- R.Matrix3x2.multiply matrix savedLinear
+                if matrix.M12 <> 0.0 || matrix.M21 <> 0.0 then
+                    nonAxisAlignedDepth <- savedNonAxis + 1
+                push (TransformGroup (matrix, cmds, savedLinear, savedNonAxis))
+
+    let rec closeTransforms () =
+        match scopes with
+        | TransformGroup (matrix, parent, savedLinear, savedNonAxis) :: rest ->
+            if not (bufferIsEmpty cmds) then
+                if cmds.HasDynamic then
+                    addDynamicNode parent (WrapGroup (matrix, finishBufferNodes cmds))
+                elif matrix = R.Matrix3x2.identity then
+                    parent.StaticBuf.AddRange(cmds.StaticBuf)
+                else
+                    parent.StaticBuf.Add(Rbt.Renderer.Cmd.Group(matrix, 1.0, resizeToList cmds.StaticBuf))
+            cmds <- parent
+            currentLinear <- savedLinear
+            nonAxisAlignedDepth <- savedNonAxis
+            scopes <- rest
+            closeTransforms ()
+        | ScrollGroup (kind, parent) :: rest ->
+            if not (bufferIsEmpty cmds) then
+                addDynamicNode parent (DynamicLayer (kind, finishBufferNodes cmds))
+            cmds <- parent
+            scopes <- rest
+            closeTransforms ()
+        | _ -> ()
+
+    let emit cmd = cmds.StaticBuf.Add(cmd)
+    let emitImage cmd =
+        if state.Opacity <= 0.0 then ()
+        else
+            hasImages <- true
+            if state.Opacity < 1.0 then emit (Rbt.Renderer.Cmd.Filtered([ R.OpacityFilter state.Opacity ], [ cmd ]))
+            else emit cmd
+
+    let inline lookupVarInfo face weight fontSize =
+        if face = lastGlyphFace && weight = lastGlyphWeight && fontSize = lastGlyphSize then
+            lastGlyphVarInfo
+        else
+            let info = Browser.FontCache.tryInstanceInfo face weight fontSize
+            lastGlyphFace <- face
+            lastGlyphWeight <- weight
+            lastGlyphSize <- fontSize
+            lastGlyphVarInfo <- info
+            info
+
+    let inline lookupFont face =
+        if face = lastFontFace then lastFontData
+        else
+            let f = Browser.FontCache.fontData face |> Option.defaultWith getFont
+            lastFontFace <- face
+            lastFontData <- f
+            f
+
+    let rec walk (rangeStart: int) (rangeEnd: int) =
+        let mutable pos = rangeStart
+        while pos < rangeEnd do
+            let hdr = Browser.VmWire.cmdBufReadHeader buf pos
+            let p = pos + 8
+            let nextPos = p + hdr.ByteLen
+            if nextPos > rangeEnd then failwith "Truncated CmdBuf record"
+            match hdr.OpCode with
+            | 0 -> // Save
+                stateShared <- true
+                scopes <- SavedState state :: scopes
+            | 1 | 16 | 50 -> // Restore / RestoreClip / RestoreLayer
+                closeTransforms ()
+                match scopes with
+                | SavedState saved :: rest ->
+                    state <- saved
+                    stateShared <- true
+                    scopes <- rest
+                | ClipGroup (path, bounds, isRect, empty, saved, parent) :: rest ->
+                    if not empty && not (bufferIsEmpty cmds) then
+                        let boundsClip =
+                            if isRect then None
+                            else
+                                match bounds with
+                                | Some (minX, minY, maxX, maxY) when nonAxisAlignedDepth = 0 ->
+                                    let bx = floor minX - 1.0
+                                    let by = floor minY - 1.0
+                                    let bw = ceil maxX + 1.0 - bx
+                                    let bh = ceil maxY + 1.0 - by
+                                    Some (rectPath bx by bw bh)
+                                | _ -> None
+                        if cmds.HasDynamic then
+                            addDynamicNode parent (WrapClip (path, R.NonZero, boundsClip, finishBufferNodes cmds))
+                        else
+                            let clipCmd = Rbt.Renderer.Cmd.Clip(path, R.NonZero, resizeToList cmds.StaticBuf)
+                            match boundsClip with
+                            | Some bPath -> parent.StaticBuf.Add(Rbt.Renderer.Cmd.Clip(bPath, R.NonZero, [ clipCmd ]))
+                            | None -> parent.StaticBuf.Add(clipCmd)
+                    cmds <- parent
+                    state <- saved
+                    stateShared <- true
+                    scopes <- rest
+                | MaskGroup (mask, bounds, saved, parent) :: rest ->
+                    if not mask.IsEmpty && not (bufferIsEmpty cmds) then
+                        let boundsClip =
+                            match bounds with
+                            | Some (minX, minY, maxX, maxY) when nonAxisAlignedDepth = 0 ->
+                                let bx = floor minX - 1.0
+                                let by = floor minY - 1.0
+                                let bw = ceil maxX + 1.0 - bx
+                                let bh = ceil maxY + 1.0 - by
+                                Some (rectPath bx by bw bh)
+                            | _ -> None
+                        if cmds.HasDynamic then
+                            addDynamicNode parent (WrapMask (mask, boundsClip, finishBufferNodes cmds))
+                        else
+                            let maskCmd = Rbt.Renderer.Cmd.Mask(mask, resizeToList cmds.StaticBuf)
+                            match boundsClip with
+                            | Some bPath -> parent.StaticBuf.Add(Rbt.Renderer.Cmd.Clip(bPath, R.NonZero, [ maskCmd ]))
+                            | None -> parent.StaticBuf.Add(maskCmd)
+                    cmds <- parent
+                    state <- saved
+                    stateShared <- true
+                    scopes <- rest
+                | FilterGroup (filters, parent) :: rest ->
+                    if not (bufferIsEmpty cmds) then
+                        if cmds.HasDynamic then
+                            addDynamicNode parent (WrapFilter (filters, finishBufferNodes cmds))
+                        else
+                            parent.StaticBuf.Add(Rbt.Renderer.Cmd.Filtered(filters, resizeToList cmds.StaticBuf))
+                    cmds <- parent
+                    scopes <- rest
+                | BlendGroup (mode, parent) :: rest ->
+                    if not (bufferIsEmpty cmds) then
+                        if cmds.HasDynamic then
+                            addDynamicNode parent (WrapBlend (mode, finishBufferNodes cmds))
+                        else
+                            parent.StaticBuf.Add(Rbt.Renderer.Cmd.Blend(mode, resizeToList cmds.StaticBuf))
+                    cmds <- parent
+                    scopes <- rest
+                | _ -> ()
+            | 2 -> // Translate
+                transform (R.Matrix3x2.translate (Browser.VmWire.cmdBufReadFloat buf p) (Browser.VmWire.cmdBufReadFloat buf (p + 8)))
+            | 3 -> // Rotate
+                transform (R.Matrix3x2.rotate (Browser.VmWire.cmdBufReadFloat buf p * System.Math.PI / 180.0))
+            | 4 -> // Scale
+                transform (R.Matrix3x2.scale (Browser.VmWire.cmdBufReadFloat buf p) (Browser.VmWire.cmdBufReadFloat buf (p + 8)))
+            | 5 -> // Skew
+                let tx = System.Math.Tan(Browser.VmWire.cmdBufReadFloat buf p * System.Math.PI / 180.0)
+                let ty = System.Math.Tan(Browser.VmWire.cmdBufReadFloat buf (p + 8) * System.Math.PI / 180.0)
+                transform { M11 = 1.0; M12 = ty; M21 = tx; M22 = 1.0; DX = 0.0; DY = 0.0 }
+            | 6 -> // ConcatMatrix
+                transform {
+                    M11 = Browser.VmWire.cmdBufReadFloat buf p
+                    M12 = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                    M21 = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                    M22 = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                    DX = Browser.VmWire.cmdBufReadFloat buf (p + 32)
+                    DY = Browser.VmWire.cmdBufReadFloat buf (p + 40) }
+            | 7 -> // SetFillColor
+                ensureWritableState ()
+                state.FillColor <- cbToColor (Browser.VmWire.cmdBufReadColor buf p)
+            | 8 -> // SetStrokeColor
+                ensureWritableState ()
+                state.StrokeColor <- cbToColor (Browser.VmWire.cmdBufReadColor buf p)
+            | 9 -> // SetLineWidth
+                ensureWritableState ()
+                state.LineWidth <- Browser.VmWire.cmdBufReadFloat buf p
+            | 10 -> // SetStrokeCap
+                ensureWritableState ()
+                let cap = Browser.VmWire.cmdBufReadString buf (Browser.VmWire.cmdBufReadInt buf p)
+                state.StrokeCap <- match cap with "round" -> R.Round | "square" -> R.Square | _ -> R.Butt
+            | 11 -> // SetStrokeJoin
+                ensureWritableState ()
+                let join = Browser.VmWire.cmdBufReadString buf (Browser.VmWire.cmdBufReadInt buf p)
+                state.StrokeJoin <- match join with "round" -> R.RoundJoin | "bevel" -> R.Bevel | _ -> R.Miter
+            | 12 -> // SetStrokeDashArray
+                ensureWritableState ()
+                let off = Browser.VmWire.cmdBufReadFloat buf p
+                state.DashArray <- cbReadDashArray buf (Browser.VmWire.cmdBufReadInt buf (p + 8)) (Browser.VmWire.cmdBufReadInt buf (p + 12))
+                state.DashOffset <- off * 1.0<R.px>
+            | 13 -> // SetOpacity
+                ensureWritableState ()
+                state.Opacity <- state.Opacity * max 0.0 (min 1.0 (Browser.VmWire.cmdBufReadFloat buf p))
+            | 14 -> // SaveClip
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let w = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let h = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let isEmpty = w <= 0.0 || h <= 0.0
+                let path = if isEmpty then [] else rectPath x y w h
+                stateShared <- true
+                push (ClipGroup (path, None, true, isEmpty, state, cmds))
+            | 15 -> // SaveClipPath
+                let path, bounds = getPathWithBounds (Browser.VmWire.cmdBufReadInt buf p)
+                stateShared <- true
+                push (ClipGroup (path, bounds, false, bounds.IsNone, state, cmds))
+            | 17 -> // FillRect
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let w = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let h = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                emit (Rbt.Renderer.Cmd.FillRect(R.rect x y w h, applyOpacity state.Opacity state.FillColor))
+            | 18 -> // StrokeRect
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let w = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let h = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                emit (Rbt.Renderer.Cmd.StrokeRect(R.rect x y w h, applyOpacity state.Opacity state.StrokeColor, state.LineWidth * 1.0<R.px>))
+            | 19 -> // FillRoundRect
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let w = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let h = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let r = Browser.VmWire.cmdBufReadFloat buf (p + 32)
+                emit (Rbt.Renderer.Cmd.FillRoundedRect(R.rect x y w h, r * 1.0<R.px>, applyOpacity state.Opacity state.FillColor))
+            | 20 -> // FillRoundRectPerCorner
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let w = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let h = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let tl = Browser.VmWire.cmdBufReadFloat buf (p + 32)
+                let tr = Browser.VmWire.cmdBufReadFloat buf (p + 40)
+                let br = Browser.VmWire.cmdBufReadFloat buf (p + 48)
+                let bl = Browser.VmWire.cmdBufReadFloat buf (p + 56)
+                emit (Rbt.Renderer.Cmd.FillRoundedRect4(R.rect x y w h, tl * 1.0<R.px>, tr * 1.0<R.px>, br * 1.0<R.px>, bl * 1.0<R.px>, applyOpacity state.Opacity state.FillColor))
+            | 21 -> // StrokeRoundRect
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let w = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let h = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let r = Browser.VmWire.cmdBufReadFloat buf (p + 32)
+                emit (Rbt.Renderer.Cmd.StrokeRoundedRect(R.rect x y w h, r * 1.0<R.px>, makeStrokeStyle state))
+            | 22 -> // DrawLine
+                let x1 = Browser.VmWire.cmdBufReadFloat buf p
+                let y1 = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let x2 = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let y2 = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let color = applyOpacity state.Opacity state.StrokeColor
+                match Browser.VmWire.cmdBufReadStyle hdr.Flags with
+                | DrawOp.Solid ->
+                    emit (Rbt.Renderer.Cmd.Line(R.vec2 x1 y1, R.vec2 x2 y2, color, state.LineWidth * 1.0<R.px>))
+                | DrawOp.Dashed ->
+                    let style : R.StrokeStyle =
+                        { Width = state.LineWidth * 1.0<R.px>; Cap = state.StrokeCap; Join = state.StrokeJoin
+                          Paint = R.Solid color; DashArray = dashedDashArray; DashOffset = state.DashOffset; MiterLimit = 10.0 }
+                    emit (Rbt.Renderer.Cmd.StrokePath([R.MoveTo(R.vec2 x1 y1); R.LineTo(R.vec2 x2 y2)], style))
+                | DrawOp.Dotted ->
+                    let style : R.StrokeStyle =
+                        { Width = state.LineWidth * 1.0<R.px>; Cap = state.StrokeCap; Join = state.StrokeJoin
+                          Paint = R.Solid color; DashArray = dottedDashArray; DashOffset = state.DashOffset; MiterLimit = 10.0 }
+                    emit (Rbt.Renderer.Cmd.StrokePath([R.MoveTo(R.vec2 x1 y1); R.LineTo(R.vec2 x2 y2)], style))
+                | DrawOp.Double ->
+                    let gap = state.LineWidth
+                    emit (Rbt.Renderer.Cmd.Line(R.vec2 x1 y1, R.vec2 x2 y2, color, state.LineWidth * 1.0<R.px>))
+                    if abs (y2 - y1) < 0.1 then
+                        emit (Rbt.Renderer.Cmd.Line(R.vec2 x1 (y1 + gap), R.vec2 x2 (y2 + gap), color, state.LineWidth * 1.0<R.px>))
+                    else
+                        emit (Rbt.Renderer.Cmd.Line(R.vec2 (x1 + gap) y1, R.vec2 (x2 + gap) y2, color, state.LineWidth * 1.0<R.px>))
+                | DrawOp.Wavy ->
+                    let style = makeStrokeStyle state
+                    let segs = [
+                        yield R.MoveTo(R.vec2 x1 y1)
+                        let mutable xPos = x1
+                        let mutable up = true
+                        while xPos < x2 do
+                            let nextX = min (xPos + 3.0) x2
+                            let yOff = if up then -2.0 else 2.0
+                            yield R.QuadTo(R.vec2 (xPos + 1.5) (y1 + yOff), R.vec2 nextX y1)
+                            xPos <- nextX
+                            up <- not up ]
+                    emit (Rbt.Renderer.Cmd.StrokePath(segs, style))
+            | 23 -> // FillCircle
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let r = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                emit (Rbt.Renderer.Cmd.FillCircle(R.vec2 x y, r * 1.0<R.px>, applyOpacity state.Opacity state.FillColor))
+            | 24 -> // StrokeCircle
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let r = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                emit (Rbt.Renderer.Cmd.StrokePath(Rbt.Renderer.Raster.ellipsePath x y r r, makeStrokeStyle state))
+            | 25 -> // FillEllipse
+                let cx = Browser.VmWire.cmdBufReadFloat buf p
+                let cy = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let rx = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let ry = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                emit (Rbt.Renderer.Cmd.FillPath(Rbt.Renderer.Raster.ellipsePath cx cy rx ry, R.Solid (applyOpacity state.Opacity state.FillColor), R.EvenOdd))
+            | 26 -> // StrokeEllipse
+                let cx = Browser.VmWire.cmdBufReadFloat buf p
+                let cy = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let rx = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let ry = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                emit (Rbt.Renderer.Cmd.StrokePath(Rbt.Renderer.Raster.ellipsePath cx cy rx ry, makeStrokeStyle state))
+            | 27 -> // FillPolygon
+                let segs = cbPointsToPath buf (Browser.VmWire.cmdBufReadInt buf p) (Browser.VmWire.cmdBufReadInt buf (p + 4)) true
+                emit (Rbt.Renderer.Cmd.FillPath(segs, R.Solid (applyOpacity state.Opacity state.FillColor), R.NonZero))
+            | 28 -> // StrokePolygon
+                let segs = cbPointsToPath buf (Browser.VmWire.cmdBufReadInt buf p) (Browser.VmWire.cmdBufReadInt buf (p + 4)) true
+                emit (Rbt.Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
+            | 29 -> // StrokePolyline
+                let segs = cbPointsToPath buf (Browser.VmWire.cmdBufReadInt buf p) (Browser.VmWire.cmdBufReadInt buf (p + 4)) false
+                emit (Rbt.Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
+            | 30 -> // FillPath
+                let segs = getPath (Browser.VmWire.cmdBufReadInt buf p)
+                emit (Rbt.Renderer.Cmd.FillPath(segs, R.Solid (applyOpacity state.Opacity state.FillColor), cbToFillRule hdr.Flags))
+            | 31 -> // FillPathWithLinearGradient
+                let x1 = Browser.VmWire.cmdBufReadFloat buf p
+                let y1 = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let x2 = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let y2 = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let segs = getPath (Browser.VmWire.cmdBufReadInt buf (p + 32))
+                let stops = cbReadGradientStops state.Opacity buf (Browser.VmWire.cmdBufReadInt buf (p + 36)) (Browser.VmWire.cmdBufReadInt buf (p + 40))
+                let spread = if (hdr.Flags &&& 2) <> 0 then R.Repeat else R.Pad
+                emit (Rbt.Renderer.Cmd.FillPath(segs, R.LinearGradient(R.vec2 x1 y1, R.vec2 x2 y2, stops, spread), cbToFillRule hdr.Flags))
+            | 32 -> // FillPathWithRadialGradient
+                let cx = Browser.VmWire.cmdBufReadFloat buf p
+                let cy = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let r = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let fx = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let fy = Browser.VmWire.cmdBufReadFloat buf (p + 32)
+                let segs = getPath (Browser.VmWire.cmdBufReadInt buf (p + 40))
+                let stops = cbReadGradientStops state.Opacity buf (Browser.VmWire.cmdBufReadInt buf (p + 44)) (Browser.VmWire.cmdBufReadInt buf (p + 48))
+                let spread = if (hdr.Flags &&& 2) <> 0 then R.Repeat else R.Pad
+                emit (Rbt.Renderer.Cmd.FillPath(segs, R.FocalRadialGradient(R.vec2 cx cy, r * 1.0<R.px>, R.vec2 fx fy, stops, spread), cbToFillRule hdr.Flags))
+            | 33 -> // FillPathWithConicGradient
+                let fromAngle = Browser.VmWire.cmdBufReadFloat buf p
+                let cx = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let cy = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let segs = getPath (Browser.VmWire.cmdBufReadInt buf (p + 24))
+                let stops = cbReadGradientStops state.Opacity buf (Browser.VmWire.cmdBufReadInt buf (p + 28)) (Browser.VmWire.cmdBufReadInt buf (p + 32))
+                let spread = if (hdr.Flags &&& 2) <> 0 then R.Repeat else R.Pad
+                emit (Rbt.Renderer.Cmd.FillPath(segs, R.ConicGradient(R.vec2 cx cy, (fromAngle - 90.0) * System.Math.PI / 180.0, stops, spread), cbToFillRule hdr.Flags))
+            | 34 -> // StrokePath
+                let segs = getPath (Browser.VmWire.cmdBufReadInt buf p)
+                emit (Rbt.Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
+            | 35 -> // FillText
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let text = Browser.VmWire.cmdBufReadString buf (Browser.VmWire.cmdBufReadInt buf (p + 16))
+                let runs = Rbt.Renderer.Text.layout (getFont()) state.FontSize text
+                emit (Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid (applyOpacity state.Opacity state.FillColor)))
+            | 36 -> // DrawGlyphs (zero intermediate uint16[] / tuple[] on standard font path)
+                let fontSize = Browser.VmWire.cmdBufReadFloat buf p
+                let gOff = Browser.VmWire.cmdBufReadInt buf (p + 8)
+                let face = Browser.VmWire.cmdBufReadInt buf (p + 12)
+                let weight = Browser.VmWire.cmdBufReadInt buf (p + 16)
+                let color = applyOpacity state.Opacity state.FillColor
+                let m = currentLinear
+                let varInfo = lookupVarInfo face weight fontSize
+                let handledVar =
+                    match varInfo with
+                    | None -> false
+                    | Some _ ->
+                        let ids, posArr = cbMaterializeGlyphArrays buf gOff
+                        if zoom = 1.0 && tryEmitCachedVariableGlyphsWithInfo face weight fontSize varInfo ids posArr color m emit then true
+                        else
+                            match instanceGlyphPathWithInfo varInfo fontSize ids posArr with
+                            | Some path -> emit (Rbt.Renderer.Cmd.FillPath(path, R.Solid color, R.NonZero)); true
+                            | None -> false
+                if not handledVar then
+                    let font = lookupFont face
+                    let idsSpan = Browser.VmWire.cmdBufReadGlyphIds buf gOff
+                    let posSpan = Browser.VmWire.cmdBufReadGlyphPosXY buf gOff
+                    let count = idsSpan.Length
+                    let snapY =
+                        fontSize >= 4.0 && fontSize <= 48.0
+                        && m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0
+                    let glyphs = Array.zeroCreate<Rbt.Renderer.Text.PositionedGlyph> count
+                    for i = 0 to count - 1 do
+                        let gx = posSpan.[i * 2]
+                        let gy = posSpan.[i * 2 + 1]
+                        let y = if snapY then System.Math.Round(gy + m.DY, System.MidpointRounding.AwayFromZero) - m.DY else gy
+                        glyphs.[i] <- { Rbt.Renderer.Text.GlyphId = int idsSpan.[i]; Rbt.Renderer.Text.X = gx; Rbt.Renderer.Text.Y = y; Rbt.Renderer.Text.XAdv = 0.0 }
+                    let run : Rbt.Renderer.Text.GlyphRun = { Font = font; FontSize = fontSize; Glyphs = glyphs; Direction = Rbt.Shaper.Shaper.LeftToRight }
+                    emit (Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 0.0 0.0, [run], R.Solid color))
+            | 37 -> // SetFont
+                ensureWritableState ()
+                let size = Browser.VmWire.cmdBufReadFloat buf p
+                let weight = Browser.VmWire.cmdBufReadInt buf (p + 8)
+                state.FontFamilies <- cbReadFamilies buf (Browser.VmWire.cmdBufReadInt buf (p + 12)) (Browser.VmWire.cmdBufReadInt buf (p + 16))
+                state.FontSize <- size
+                state.FontWeight <- weight
+                state.FontItalic <- (hdr.Flags &&& 1) <> 0
+            | 38 -> // DrawImage
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let w = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let h = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let bmp : DrawOp.ImageBitmap = { W = Browser.VmWire.cmdBufReadInt buf (p + 32); H = Browser.VmWire.cmdBufReadInt buf (p + 36); Pixels = resolveImage (Browser.VmWire.cmdBufReadInt buf (p + 40)) }
+                emitImage (Rbt.Renderer.Cmd.DrawImage(Browser.ImageHandles.framebufferOf bmp, R.rect 0.0 0.0 (float bmp.W) (float bmp.H), R.rect x y w h, true))
+            | 39 -> // DrawImageNearest
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let w = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let h = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let bmp : DrawOp.ImageBitmap = { W = Browser.VmWire.cmdBufReadInt buf (p + 32); H = Browser.VmWire.cmdBufReadInt buf (p + 36); Pixels = resolveImage (Browser.VmWire.cmdBufReadInt buf (p + 40)) }
+                emitImage (Rbt.Renderer.Cmd.DrawImage(Browser.ImageHandles.framebufferOf bmp, R.rect 0.0 0.0 (float bmp.W) (float bmp.H), R.rect x y w h, false))
+            | 40 -> // DrawImageRegion
+                let dx = Browser.VmWire.cmdBufReadFloat buf p
+                let dy = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let dw = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let dh = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let sx = Browser.VmWire.cmdBufReadFloat buf (p + 32)
+                let sy = Browser.VmWire.cmdBufReadFloat buf (p + 40)
+                let sw = Browser.VmWire.cmdBufReadFloat buf (p + 48)
+                let sh = Browser.VmWire.cmdBufReadFloat buf (p + 56)
+                let bmp : DrawOp.ImageBitmap = { W = Browser.VmWire.cmdBufReadInt buf (p + 64); H = Browser.VmWire.cmdBufReadInt buf (p + 68); Pixels = resolveImage (Browser.VmWire.cmdBufReadInt buf (p + 72)) }
+                emitImage (Rbt.Renderer.Cmd.DrawImage(Browser.ImageHandles.framebufferOf bmp, R.rect sx sy sw sh, R.rect dx dy dw dh, true))
+            | 41 -> // DrawBoxShadow
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let w = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let h = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let ox = Browser.VmWire.cmdBufReadFloat buf (p + 32)
+                let oy = Browser.VmWire.cmdBufReadFloat buf (p + 40)
+                let blur = Browser.VmWire.cmdBufReadFloat buf (p + 48)
+                let spread = Browser.VmWire.cmdBufReadFloat buf (p + 56)
+                let inset = (hdr.Flags &&& 1) <> 0
+                let radius = if (hdr.Flags &&& 2) <> 0 then Some (Browser.VmWire.cmdBufReadFloat buf (p + 64)) else None
+                let c = applyOpacity state.Opacity (cbToColor (Browser.VmWire.cmdBufReadColor buf (p + 72)))
+                if inset then
+                    let clampR (r: float) (bw: float) (bh: float) = max 0.0 (min r (min bw bh / 2.0))
+                    let r = radius |> Option.defaultValue 0.0
+                    let outer = gradientFillPath x y w h (Some (clampR r w h))
+                    let iw, ih = w - 2.0 * spread, h - 2.0 * spread
+                    if iw <= 0.0 || ih <= 0.0 then
+                        emit (Rbt.Renderer.Cmd.FillPath(outer, R.Solid c, R.NonZero))
+                    elif blur <= 0.0 && ox = 0.0 && oy = 0.0 && spread > 0.0 then
+                        let ring = outer @ gradientFillPath (x + spread) (y + spread) iw ih (Some (clampR (max 0.0 (r - spread)) iw ih))
+                        emit (Rbt.Renderer.Cmd.FillPath(ring, R.Solid c, R.EvenOdd))
+                    elif blur <= 0.0 && r <= 0.01 then
+                        let ix0 = max x (min (x + w) (x + spread + ox))
+                        let ix1 = max ix0 (min (x + w) (x + spread + ox + iw))
+                        let iy0 = max y (min (y + h) (y + spread + oy))
+                        let iy1 = max iy0 (min (y + h) (y + spread + oy + ih))
+                        let mh = iy1 - iy0
+                        if iy0 > y + 0.001 then emit (Rbt.Renderer.Cmd.FillRect(R.rect x y w (iy0 - y), c))
+                        if y + h > iy1 + 0.001 then emit (Rbt.Renderer.Cmd.FillRect(R.rect x iy1 w (y + h - iy1), c))
+                        if mh > 0.001 && ix0 > x + 0.001 then emit (Rbt.Renderer.Cmd.FillRect(R.rect x iy0 (ix0 - x) mh, c))
+                        if mh > 0.001 && x + w > ix1 + 0.001 then emit (Rbt.Renderer.Cmd.FillRect(R.rect ix1 iy0 (x + w - ix1) mh, c))
+                    elif blur <= 0.0 then
+                        let inner = gradientFillPath (x + spread + ox) (y + spread + oy) iw ih (Some (clampR (max 0.0 (r - spread)) iw ih))
+                        let pad = abs ox + abs oy + abs spread + 4.0
+                        let big = rectPath (x - pad) (y - pad) (w + 2.0 * pad) (h + 2.0 * pad)
+                        emit (Rbt.Renderer.Cmd.Clip(outer, R.NonZero, [ Rbt.Renderer.Cmd.FillPath(big @ inner, R.Solid c, R.EvenOdd) ]))
+                    elif w > 0.0 && h > 0.0 then
+                        let rBlur = max 1 (int (System.Math.Round(blur * 0.5)))
+                        let pad = max 4 (int (ceil (abs ox + abs oy + float rBlur * 3.0 + abs spread + 4.0)))
+                        let sw = max 1 (int (ceil w)) + 2 * pad
+                        let sh = max 1 (int (ceil h)) + 2 * pad
+                        let inner = gradientFillPath (float pad + spread + ox) (float pad + spread + oy) iw ih (Some (clampR (max 0.0 (r - spread)) iw ih))
+                        let frame = rectPath 0.0 0.0 (float sw) (float sh) @ inner
+                        let backend = Rbt.Renderer.Raster.create ()
+                        backend.Init sw sh
+                        backend.Submit
+                            [ Rbt.Renderer.Cmd.Clear (R.Color.rgba 0uy 0uy 0uy 0uy)
+                              Rbt.Renderer.Cmd.Filtered([ R.Blur rBlur ], [ Rbt.Renderer.Cmd.FillPath(frame, R.Solid c, R.EvenOdd) ]) ]
+                        let shadowFb = backend.Finish()
+                        emit (Rbt.Renderer.Cmd.Clip(outer, R.NonZero, [
+                            Rbt.Renderer.Cmd.DrawImage(shadowFb, R.rect (float pad) (float pad) w h, R.rect x y w h, false)
+                        ]))
+                else
+                    let cr = radius |> Option.map (fun r -> r * 1.0<R.px>)
+                    let rBlur = if blur <= 0.0 then 0 else max 1 (int (blur * 0.5))
+                    let shadowCmd = Rbt.Renderer.Cmd.BoxShadow(R.rect x y w h, ox, oy, rBlur, spread * 1.0<R.px>, c, false, cr)
+                    if w > 0.0 && h > 0.0 then
+                        let clampR (r: float) (bw: float) (bh: float) = max 0.0 (min r (min bw bh / 2.0))
+                        let pad = abs ox + abs oy + float rBlur * 3.0 + max 0.0 spread + 8.0
+                        let outer = rectPath (x - pad) (y - pad) (w + 2.0 * pad) (h + 2.0 * pad)
+                        let inner = gradientFillPath x y w h (radius |> Option.map (fun r -> clampR r w h))
+                        emit (Rbt.Renderer.Cmd.Clip(outer @ inner, R.EvenOdd, [ shadowCmd ]))
+                    else emit shadowCmd
+            | 42 -> // DrawTextShadow
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let ox = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let oy = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let blur = Browser.VmWire.cmdBufReadFloat buf (p + 32)
+                let text = Browser.VmWire.cmdBufReadString buf (Browser.VmWire.cmdBufReadInt buf (p + 40))
+                let c = applyOpacity state.Opacity (cbToColor (Browser.VmWire.cmdBufReadColor buf (p + 44)))
+                let runs = Rbt.Renderer.Text.layout (getFont()) state.FontSize text
+                emit (Rbt.Renderer.Cmd.Filtered([R.DropShadow(ox, oy, int blur, c)], [Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid c)]))
+            | 43 -> // DrawTextShadowGlyphs
+                let fontSize = Browser.VmWire.cmdBufReadFloat buf p
+                let ox = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let oy = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let blur = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let gOff = Browser.VmWire.cmdBufReadInt buf (p + 32)
+                let face = Browser.VmWire.cmdBufReadInt buf (p + 36)
+                let weight = Browser.VmWire.cmdBufReadInt buf (p + 40)
+                let c = applyOpacity state.Opacity (cbToColor (Browser.VmWire.cmdBufReadColor buf (p + 44)))
+                let varInfo = lookupVarInfo face weight fontSize
+                match varInfo with
+                | Some _ ->
+                    let ids, posArr = cbMaterializeGlyphArrays buf gOff
+                    match instanceGlyphPathWithInfo varInfo fontSize ids posArr with
+                    | Some path ->
+                        emit (Rbt.Renderer.Cmd.Filtered([R.DropShadow(ox, oy, int blur, c)], [Rbt.Renderer.Cmd.FillPath(path, R.Solid c, R.NonZero)]))
+                    | None -> ()
+                | None ->
+                    let font = lookupFont face
+                    let idsSpan = Browser.VmWire.cmdBufReadGlyphIds buf gOff
+                    let posSpan = Browser.VmWire.cmdBufReadGlyphPosXY buf gOff
+                    let count = idsSpan.Length
+                    let glyphs = Array.zeroCreate<Rbt.Renderer.Text.PositionedGlyph> count
+                    for i = 0 to count - 1 do
+                        glyphs.[i] <- { Rbt.Renderer.Text.GlyphId = int idsSpan.[i]; Rbt.Renderer.Text.X = posSpan.[i * 2]; Rbt.Renderer.Text.Y = posSpan.[i * 2 + 1]; Rbt.Renderer.Text.XAdv = 0.0 }
+                    let run : Rbt.Renderer.Text.GlyphRun = { Font = font; FontSize = fontSize; Glyphs = glyphs; Direction = Rbt.Shaper.Shaper.LeftToRight }
+                    emit (Rbt.Renderer.Cmd.Filtered([R.DropShadow(ox, oy, int blur, c)], [Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 0.0 0.0, [run], R.Solid c)]))
+            | 44 -> // FillLinearGradient
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let w = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let h = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let angle = Browser.VmWire.cmdBufReadFloat buf (p + 32)
+                let radius = if (hdr.Flags &&& 1) <> 0 then Some (Browser.VmWire.cmdBufReadFloat buf (p + 40)) else None
+                let stops = cbReadGradientStops state.Opacity buf (Browser.VmWire.cmdBufReadInt buf (p + 48)) (Browser.VmWire.cmdBufReadInt buf (p + 52))
+                let p0, p1 = linearGradientEndpoints x y w h angle
+                let spread = if (hdr.Flags &&& 2) <> 0 then R.Repeat else R.Pad
+                emit (Rbt.Renderer.Cmd.FillPath(gradientFillPath x y w h radius, R.LinearGradient(p0, p1, stops, spread), R.NonZero))
+            | 45 -> // FillRadialGradient
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let w = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let h = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let cx = Browser.VmWire.cmdBufReadFloat buf (p + 32)
+                let cy = Browser.VmWire.cmdBufReadFloat buf (p + 40)
+                let rx = Browser.VmWire.cmdBufReadFloat buf (p + 48)
+                let ry = Browser.VmWire.cmdBufReadFloat buf (p + 56)
+                let radius = if (hdr.Flags &&& 1) <> 0 then Some (Browser.VmWire.cmdBufReadFloat buf (p + 64)) else None
+                let repeating = (hdr.Flags &&& 2) <> 0
+                let spread = if repeating then R.Repeat else R.Pad
+                let clipPath = gradientFillPath x y w h radius
+                let stops = cbReadGradientStops state.Opacity buf (Browser.VmWire.cmdBufReadInt buf (p + 72)) (Browser.VmWire.cmdBufReadInt buf (p + 76))
+                if rx > 0.0 && ry > 0.0 && abs (rx - ry) >= 0.01 && w > 0.0 && h > 0.0 then
+                    let gw = min 256 (max 2 (int (ceil w)))
+                    let gh = min 256 (max 2 (int (ceil h)))
+                    let gStops = stops |> List.sortBy (fun s -> s.Offset) |> List.toArray
+                    let pixels = System.GC.AllocateUninitializedArray<uint32>(gw * gh)
+                    let invRx = 1.0 / rx
+                    let invRy = 1.0 / ry
+                    let sampleEll (t: float) =
+                        let t = if repeating then t - floor t else max 0.0 (min 1.0 t)
+                        if gStops.Length = 0 then 0u
+                        elif gStops.Length = 1 || t <= gStops.[0].Offset then R.Pixel.fromColorPremul gStops.[0].StopColor
+                        elif t >= gStops.[gStops.Length - 1].Offset then R.Pixel.fromColorPremul gStops.[gStops.Length - 1].StopColor
+                        else
+                            let mutable idx = 0
+                            while idx + 1 < gStops.Length - 1 && t > gStops.[idx + 1].Offset do idx <- idx + 1
+                            let a = gStops.[idx]
+                            let b = gStops.[idx + 1]
+                            let f = if b.Offset = a.Offset then 0.0 else (t - a.Offset) / (b.Offset - a.Offset)
+                            let a0 = float a.StopColor.A / 255.0
+                            let a1 = float b.StopColor.A / 255.0
+                            let alpha = a0 + (a1 - a0) * f
+                            let pr = (float a.StopColor.R * a0) + (float b.StopColor.R * a1 - float a.StopColor.R * a0) * f
+                            let pg = (float a.StopColor.G * a0) + (float b.StopColor.G * a1 - float a.StopColor.G * a0) * f
+                            let pb = (float a.StopColor.B * a0) + (float b.StopColor.B * a1 - float a.StopColor.B * a0) * f
+                            R.Pixel.pack (byte (max 0.0 (min 255.0 (round pb)))) (byte (max 0.0 (min 255.0 (round pg)))) (byte (max 0.0 (min 255.0 (round pr)))) (byte (max 0.0 (min 255.0 (round (alpha * 255.0)))))
+                    for py = 0 to gh - 1 do
+                        let gy = (y + (float py + 0.5) / float gh * h - cy) * invRy
+                        let row = py * gw
+                        for px = 0 to gw - 1 do
+                            let gx = (x + (float px + 0.5) / float gw * w - cx) * invRx
+                            pixels.[row + px] <- sampleEll (sqrt (gx * gx + gy * gy))
+                    hasImages <- true
+                    emit (Rbt.Renderer.Cmd.Clip(clipPath, R.NonZero, [
+                        Rbt.Renderer.Cmd.DrawImage(R.Framebuffer.ofArray pixels gw gh, R.rect 0.0 0.0 (float gw) (float gh), R.rect x y w h, true)
+                    ]))
+                else
+                    emit (Rbt.Renderer.Cmd.FillPath(clipPath, R.RadialGradient(R.vec2 cx cy, (max 0.0 rx) * 1.0<R.px>, stops, spread), R.NonZero))
+            | 46 -> // FillConicGradient
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let w = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let h = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let fromAngle = Browser.VmWire.cmdBufReadFloat buf (p + 32)
+                let atXPct = Browser.VmWire.cmdBufReadFloat buf (p + 40)
+                let atYPct = Browser.VmWire.cmdBufReadFloat buf (p + 48)
+                let radius = if (hdr.Flags &&& 1) <> 0 then Some (Browser.VmWire.cmdBufReadFloat buf (p + 56)) else None
+                let stops = cbReadGradientStops state.Opacity buf (Browser.VmWire.cmdBufReadInt buf (p + 64)) (Browser.VmWire.cmdBufReadInt buf (p + 68))
+                let cx = x + w * (atXPct / 100.0)
+                let cy = y + h * (atYPct / 100.0)
+                emit (Rbt.Renderer.Cmd.FillPath(gradientFillPath x y w h radius, R.ConicGradient(R.vec2 cx cy, (fromAngle - 90.0) * System.Math.PI / 180.0, stops, R.Pad), R.NonZero))
+            | 47 -> // SaveLayerWithFilters
+                push (FilterGroup (cbReadFilters buf (Browser.VmWire.cmdBufReadInt buf (p + 32)) (Browser.VmWire.cmdBufReadInt buf (p + 36)), cmds))
+            | 48 -> // SaveLayerWithBlur
+                push (FilterGroup ([ R.Blur (int (Browser.VmWire.cmdBufReadFloat buf p)) ], cmds))
+            | 49 -> // FillPathWithPattern
+                let pwF = Browser.VmWire.cmdBufReadFloat buf p
+                let phF = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let segs = getPath (Browser.VmWire.cmdBufReadInt buf (p + 16))
+                let patternCmds = translateCmdBufRange zoom buf resolveImage (p + 24) nextPos (depth + 1) |> resolveForComposition 0.0 0.0
+                let backend = Rbt.Renderer.Raster.create()
+                let pw = max 1 (int (System.Math.Round pwF))
+                let ph = max 1 (int (System.Math.Round phF))
+                backend.Init pw ph
+                backend.Submit (Rbt.Renderer.Cmd.Clear (R.Color.rgba 0uy 0uy 0uy 0uy) :: patternCmds)
+                let patternFb = backend.Finish()
+                let sx = if float pw > 0.0 then pwF / float pw else 1.0
+                let sy = if float ph > 0.0 then phF / float ph else 1.0
+                let patMatrix =
+                    if abs (sx - 1.0) > 1e-4 || abs (sy - 1.0) > 1e-4 then R.Matrix3x2.scale sx sy
+                    else R.Matrix3x2.identity
+                emit (Rbt.Renderer.Cmd.FillPath(segs, R.TilingPaint(patternFb, patMatrix, R.Repeat, R.Repeat), cbToFillRule hdr.Flags))
+            | 51 -> // SaveClipPathUnion
+                let auxOff = Browser.VmWire.cmdBufReadInt buf p
+                let count = Browser.VmWire.cmdBufReadInt buf (p + 4)
+                let mutable unionBounds : (float * float * float * float) option = None
+                let b = Browser.VmWire.cmdBufAuxBase buf auxOff (count * 56)
+                let mask =
+                    if count <= 0 then []
+                    else
+                        let mutable acc = []
+                        for i = count - 1 downto 0 do
+                            let fp = b + i * 56
+                            let segs, bounds = getPathWithBounds (Browser.VmWire.cmdBufReadAuxInt buf fp)
+                            let rule = cbToFillRule (Browser.VmWire.cmdBufReadAuxInt buf (fp + 4))
+                            let a = Browser.VmWire.cmdBufReadAuxFloat buf (fp + 8)
+                            let bM = Browser.VmWire.cmdBufReadAuxFloat buf (fp + 16)
+                            let c = Browser.VmWire.cmdBufReadAuxFloat buf (fp + 24)
+                            let d = Browser.VmWire.cmdBufReadAuxFloat buf (fp + 32)
+                            let e = Browser.VmWire.cmdBufReadAuxFloat buf (fp + 40)
+                            let f = Browser.VmWire.cmdBufReadAuxFloat buf (fp + 48)
+                            match bounds with
+                            | Some (minX, minY, maxX, maxY) ->
+                                let x0, y0 = a * minX + c * minY + e, bM * minX + d * minY + f
+                                let x1, y1 = a * maxX + c * minY + e, bM * maxX + d * minY + f
+                                let x2, y2 = a * maxX + c * maxY + e, bM * maxX + d * maxY + f
+                                let x3, y3 = a * minX + c * maxY + e, bM * maxX + d * maxY + f
+                                let bminX = min (min x0 x1) (min x2 x3)
+                                let bminY = min (min y0 y1) (min y2 y3)
+                                let bmaxX = max (max x0 x1) (max x2 x3)
+                                let bmaxY = max (max y0 y1) (max y2 y3)
+                                unionBounds <-
+                                    match unionBounds with
+                                    | None -> Some (bminX, bminY, bmaxX, bmaxY)
+                                    | Some (u0, v0, u1, v1) -> Some (min u0 bminX, min v0 bminY, max u1 bmaxX, max v1 bmaxY)
+                            | None -> ()
+                            let fill = Rbt.Renderer.Cmd.FillPath(segs, R.Solid R.Color.white, rule)
+                            let m : R.Matrix3x2 = { M11 = a; M12 = bM; M21 = c; M22 = d; DX = e; DY = f }
+                            acc <- (if m = R.Matrix3x2.identity then fill else Rbt.Renderer.Cmd.Group(m, 1.0, [fill])) :: acc
+                        acc
+                stateShared <- true
+                push (MaskGroup (mask, unionBounds, state, cmds))
+            | 52 -> // TranslateViewportFixed
+                push (ScrollGroup (FixedLayer, cmds))
+            | 53 -> // TranslateViewportSticky
+                let f = hdr.Flags
+                let baseX = Browser.VmWire.cmdBufReadFloat buf p
+                let baseY = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let boxW = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let boxH = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let leftOpt = if (f &&& 1) <> 0 then Some (Browser.VmWire.cmdBufReadFloat buf (p + 32)) else None
+                let rightOpt = if (f &&& 2) <> 0 then Some (Browser.VmWire.cmdBufReadFloat buf (p + 40)) else None
+                let topOpt = if (f &&& 4) <> 0 then Some (Browser.VmWire.cmdBufReadFloat buf (p + 48)) else None
+                let bottomOpt = if (f &&& 8) <> 0 then Some (Browser.VmWire.cmdBufReadFloat buf (p + 56)) else None
+                let cb = if (f &&& 16) <> 0 then Some (Browser.VmWire.cmdBufReadFloat buf (p + 64), Browser.VmWire.cmdBufReadFloat buf (p + 72), Browser.VmWire.cmdBufReadFloat buf (p + 80), Browser.VmWire.cmdBufReadFloat buf (p + 88)) else None
+                let portX = Browser.VmWire.cmdBufReadFloat buf (p + 96)
+                let portY = Browser.VmWire.cmdBufReadFloat buf (p + 104)
+                let portW = Browser.VmWire.cmdBufReadFloat buf (p + 112)
+                let portH = Browser.VmWire.cmdBufReadFloat buf (p + 120)
+                push (ScrollGroup (StickyLayer (baseX, baseY, boxW, boxH, leftOpt, rightOpt, topOpt, bottomOpt, cb, portX, portY, portW, portH), cmds))
+            | 54 -> // SaveMask
+                let maskCmds = translateCmdBufRange zoom buf resolveImage (p + 8) nextPos (depth + 1) |> resolveForComposition 0.0 0.0
+                stateShared <- true
+                push (MaskGroup (maskCmds, None, state, cmds))
+            | 55 -> // SaveBlendMode
+                let mode = Browser.VmWire.cmdBufReadString buf (Browser.VmWire.cmdBufReadInt buf p)
+                push (BlendGroup (toBlendMode mode, cmds))
+            | 56 -> // SaveMaskLuminance
+                let innerCmds = translateCmdBufRange zoom buf resolveImage (p + 8) nextPos (depth + 1) |> resolveForComposition 0.0 0.0
+                let maskCmds =
+                    if innerCmds.IsEmpty then []
+                    else [ Rbt.Renderer.Cmd.Filtered([ R.Custom luminanceToAlphaPass ], innerCmds) ]
+                stateShared <- true
+                push (MaskGroup (maskCmds, None, state, cmds))
+            | 57 -> // ApplyBackdropFilter
+                let x = Browser.VmWire.cmdBufReadFloat buf p
+                let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+                let w = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+                let h = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+                let radius = if (hdr.Flags &&& 1) <> 0 then Some (Browser.VmWire.cmdBufReadFloat buf (p + 32)) else None
+                let filters = cbReadFilters buf (Browser.VmWire.cmdBufReadInt buf (p + 40)) (Browser.VmWire.cmdBufReadInt buf (p + 44))
+                emit (Rbt.Renderer.Cmd.BackdropFilter(gradientFillPath x y w h radius, R.NonZero, filters, []))
+            | Browser.VmWire.CmdOpStaticGroupBegin ->
+                walk (p + 8) nextPos
+            | Browser.VmWire.CmdOpScopeEnd -> ()
+            | 58 -> () // Handled at top level by translateScrollableFromCmdBuf
+            | other -> failwithf "Unsupported CmdBuf opcode %d" other
+            pos <- nextPos
+
+    walk startPos endPos
+    closeTransforms ()
+    { Nodes = finishBufferNodes cmds; HasScrollLayers = cmds.HasDynamic; HasImages = hasImages; FrameId = 0L; Patch = None }
+
+/// Phase 2 entry point: translates a flat "DSL1" CmdBufSlice directly into ScrollableCmds
+/// with zero intermediate DrawOp or DrawOp list allocations.
+let translateScrollableFromCmdBuf (zoom: float) (buf: Browser.VmWire.CmdBufSlice) (resolveImage: int -> obj) : ScrollableCmds =
+    let buildPatch (x: float) (y: float) (w: float) (h: float) (bgCol: R.Color) (patchStart: int) (patchEnd: int) =
+        let fid = allocFrameId ()
+        let patchRes = translateCmdBufRange zoom buf resolveImage patchStart patchEnd 0
+        let dirty = R.rect x y w h
+        let patchInfo, prevHasImages =
+            match lastScrollable with
+            | Some (prevZoom, prev) when prevZoom = zoom && prev.FrameId > 0L ->
+                let fallbackNodes =
+                    match prev.Patch with
+                    | Some pp ->
+                        lazy (
+                            let prevFull = pp.Fallback.Value
+                            let prevPatch = resolveNodes 0.0 0.0 pp.PatchNodes
+                            let cp =
+                                Rbt.Renderer.Cmd.Clip(
+                                    [ R.MoveTo (R.vec2 (float pp.Dirty.Pos.X) (float pp.Dirty.Pos.Y))
+                                      R.LineTo (R.vec2 (float (pp.Dirty.Pos.X + pp.Dirty.Size.X)) (float pp.Dirty.Pos.Y))
+                                      R.LineTo (R.vec2 (float (pp.Dirty.Pos.X + pp.Dirty.Size.X)) (float (pp.Dirty.Pos.Y + pp.Dirty.Size.Y)))
+                                      R.LineTo (R.vec2 (float pp.Dirty.Pos.X) (float (pp.Dirty.Pos.Y + pp.Dirty.Size.Y)))
+                                      R.Close ],
+                                    R.NonZero,
+                                    Rbt.Renderer.Cmd.Clear pp.Bg :: prevPatch)
+                            prevFull @ [ StaticCmds [ cp ] ])
+                    | None -> lazy prev.Nodes
+                { BaseFrameId = prev.FrameId
+                  Dirty = dirty
+                  Bg = bgCol
+                  PatchNodes = patchRes.Nodes
+                  Fallback = fallbackNodes }, prev.HasImages
+            | _ ->
+                { BaseFrameId = 0L
+                  Dirty = dirty
+                  Bg = bgCol
+                  PatchNodes = patchRes.Nodes
+                  Fallback = lazy [] }, false
+        let res = { Nodes = patchRes.Nodes; HasScrollLayers = patchRes.HasScrollLayers; HasImages = patchRes.HasImages || prevHasImages; FrameId = fid; Patch = Some patchInfo }
+        lastScrollable <- Some (zoom, res)
+        res
+    if (buf.Flags &&& Browser.VmWire.CmdBufFlagIsDamagePatch) <> 0 then
+        match Browser.VmWire.cmdBufReadDirtyRect buf with
+        | Some (x, y, w, h) -> buildPatch x y w h (cbToColor buf.Background) 0 buf.CmdLen
+        | None ->
+            let fid = allocFrameId ()
+            let inner = translateCmdBufRange zoom buf resolveImage 0 buf.CmdLen 0
+            let res = { inner with FrameId = fid; Patch = None }
+            lastScrollable <- Some (zoom, res)
+            res
+    elif buf.CmdLen >= 8 then
+        let hdr = Browser.VmWire.cmdBufReadHeader buf 0
+        if hdr.OpCode = 58 && 8 + hdr.ByteLen = buf.CmdLen then
+            let p = 8
+            let x = Browser.VmWire.cmdBufReadFloat buf p
+            let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
+            let w = Browser.VmWire.cmdBufReadFloat buf (p + 16)
+            let h = Browser.VmWire.cmdBufReadFloat buf (p + 24)
+            let bg = cbToColor (Browser.VmWire.cmdBufReadColor buf (p + 32))
+            buildPatch x y w h bg (p + 40) buf.CmdLen
+        else
+            let fid = allocFrameId ()
+            let inner = translateCmdBufRange zoom buf resolveImage 0 buf.CmdLen 0
+            let res = { inner with FrameId = fid; Patch = None }
+            lastScrollable <- Some (zoom, res)
+            res
+    else
+        let fid = allocFrameId ()
+        let res = { Nodes = []; HasScrollLayers = false; HasImages = false; FrameId = fid; Patch = None }
+        lastScrollable <- Some (zoom, res)
+        res

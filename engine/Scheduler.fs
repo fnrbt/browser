@@ -35,7 +35,7 @@ let create (root: DomNode) (canvas: obj) (stylesheet: StyleSheet) (ctx: Context)
             Canvas = canvas
             Stylesheet = stylesheet
             UnitContext = ctx
-            LayoutCache = Map.empty
+            LayoutCache = emptyLayoutCache ()
             PrevLayout = None
         }
         FrameCallbacks = []

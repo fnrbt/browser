@@ -172,6 +172,41 @@
   // --- MediaStreamTrack & MediaStream ---
   var trackCounter = 0;
   var streamCounter = 0;
+  var senderCounter = 0;
+
+  var shallowClone = function (obj) {
+    if (!obj || typeof obj !== 'object') return obj;
+    if (Array.isArray(obj)) return obj.map(shallowClone);
+    var out = {};
+    for (var k in obj) {
+      if (Object.prototype.hasOwnProperty.call(obj, k)) {
+        out[k] = shallowClone(obj[k]);
+      }
+    }
+    return out;
+  };
+
+  var defaultTrackSettings = function (kind) {
+    if (kind === 'video') return { width: 320, height: 240, frameRate: 15 };
+    return { sampleRate: 48000, channelCount: 2, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  };
+
+  var defaultTrackCapabilities = function (kind) {
+    if (kind === 'video') {
+      return {
+        width: { min: 1, max: 1920 },
+        height: { min: 1, max: 1080 },
+        frameRate: { min: 1, max: 60 }
+      };
+    }
+    return {
+      sampleRate: { min: 8000, max: 48000 },
+      channelCount: { min: 1, max: 2 },
+      echoCancellation: [true, false],
+      noiseSuppression: [true, false],
+      autoGainControl: [true, false]
+    };
+  };
 
   var MediaStreamTrack = function MediaStreamTrack(info) {
     info = info || {};
@@ -185,6 +220,9 @@
     this.onmute = null;
     this.onunmute = null;
     hide(this, '_enabled', info.enabled !== false);
+    hide(this, '_constraints', info.constraints && typeof info.constraints === 'object' ? shallowClone(info.constraints) : {});
+    hide(this, '_settings', info.settings && typeof info.settings === 'object' ? shallowClone(info.settings) : defaultTrackSettings(this.kind));
+    hide(this, '_capabilities', info.capabilities && typeof info.capabilities === 'object' ? shallowClone(info.capabilities) : defaultTrackCapabilities(this.kind));
   };
   Object.defineProperty(MediaStreamTrack.prototype, 'enabled', {
     get: function () { return !!this._enabled; },
@@ -208,16 +246,37 @@
       kind: this.kind,
       label: this.label,
       enabled: this.enabled,
-      readyState: this.readyState
+      readyState: this.readyState,
+      constraints: this._constraints,
+      settings: this._settings,
+      capabilities: this._capabilities
     });
   };
   MediaStreamTrack.prototype.getSettings = function () {
-    if (this.kind === 'video') return { width: 320, height: 240, frameRate: 15 };
-    return { sampleRate: 48000, channelCount: 2, echoCancellation: true };
+    return shallowClone(this._settings || defaultTrackSettings(this.kind));
   };
-  MediaStreamTrack.prototype.getCapabilities = function () { return this.getSettings(); };
-  MediaStreamTrack.prototype.getConstraints = function () { return {}; };
-  MediaStreamTrack.prototype.applyConstraints = function () { return Promise.resolve(); };
+  MediaStreamTrack.prototype.getCapabilities = function () {
+    return shallowClone(this._capabilities || defaultTrackCapabilities(this.kind));
+  };
+  MediaStreamTrack.prototype.getConstraints = function () {
+    return shallowClone(this._constraints || {});
+  };
+  MediaStreamTrack.prototype.applyConstraints = function (constraints) {
+    var track = this;
+    var nextConstraints = constraints && typeof constraints === 'object' ? shallowClone(constraints) : {};
+    return new Promise(function (resolve, reject) {
+      var res = rpc(0, 'applyTrackConstraints', { trackId: track.id, constraints: nextConstraints });
+      if (!res || !res.ok) {
+        reject(new Error((res && res.error) || 'applyConstraints failed'));
+        return;
+      }
+      track._constraints = nextConstraints;
+      if (res.settings && typeof res.settings === 'object') {
+        track._settings = shallowClone(res.settings);
+      }
+      resolve();
+    });
+  };
   MediaStreamTrack.prototype.addEventListener = function (t, fn) { addEv(this, t, fn); };
   MediaStreamTrack.prototype.removeEventListener = function (t, fn) { removeEv(this, t, fn); };
   MediaStreamTrack.prototype.dispatchEvent = function (ev) { return dispatchEv(this, ev); };
@@ -281,26 +340,184 @@
   MediaStream.prototype.removeEventListener = function (t, fn) { removeEv(this, t, fn); };
   MediaStream.prototype.dispatchEvent = function (ev) { return dispatchEv(this, ev); };
 
+  // --- RTCIceTransport / RTCDtlsTransport / RTCSctpTransport ---
+  var RTCIceTransport = function RTCIceTransport(pc) {
+    initEmitter(this);
+    hide(this, '_pc', pc || null);
+    this.role = 'controlling';
+    this.component = 'rtp';
+    this.state = 'new';
+    this.gatheringState = 'new';
+    this.onstatechange = null;
+    this.ongatheringstatechange = null;
+    this.onselectedcandidatepairchange = null;
+  };
+  RTCIceTransport.prototype.getLocalCandidates = function () { return []; };
+  RTCIceTransport.prototype.getRemoteCandidates = function () { return []; };
+  RTCIceTransport.prototype.getSelectedCandidatePair = function () { return null; };
+  RTCIceTransport.prototype.getLocalParameters = function () { return null; };
+  RTCIceTransport.prototype.getRemoteParameters = function () { return null; };
+  RTCIceTransport.prototype.addEventListener = function (t, fn) { addEv(this, t, fn); };
+  RTCIceTransport.prototype.removeEventListener = function (t, fn) { removeEv(this, t, fn); };
+  RTCIceTransport.prototype.dispatchEvent = function (ev) { return dispatchEv(this, ev); };
+
+  var RTCDtlsTransport = function RTCDtlsTransport(iceTransport, pc) {
+    initEmitter(this);
+    hide(this, '_pc', pc || null);
+    this.iceTransport = iceTransport || new RTCIceTransport(pc);
+    this.state = 'new';
+    this.onstatechange = null;
+    this.onerror = null;
+  };
+  RTCDtlsTransport.prototype.getRemoteCertificates = function () { return []; };
+  RTCDtlsTransport.prototype.addEventListener = function (t, fn) { addEv(this, t, fn); };
+  RTCDtlsTransport.prototype.removeEventListener = function (t, fn) { removeEv(this, t, fn); };
+  RTCDtlsTransport.prototype.dispatchEvent = function (ev) { return dispatchEv(this, ev); };
+
+  var RTCSctpTransport = function RTCSctpTransport(dtlsTransport, pc) {
+    initEmitter(this);
+    hide(this, '_pc', pc || null);
+    this.transport = dtlsTransport || null;
+    this.state = 'connecting';
+    this.maxMessageSize = 262144;
+    this.maxChannels = 65535;
+    this.onstatechange = null;
+  };
+  RTCSctpTransport.prototype.addEventListener = function (t, fn) { addEv(this, t, fn); };
+  RTCSctpTransport.prototype.removeEventListener = function (t, fn) { removeEv(this, t, fn); };
+  RTCSctpTransport.prototype.dispatchEvent = function (ev) { return dispatchEv(this, ev); };
+
+  var setTransportState = function (tr, nextState) {
+    if (!tr || !nextState || tr.state === nextState) return;
+    tr.state = nextState;
+    dispatchEv(tr, makeEvent('statechange'));
+  };
+
+  var mapConnectionToDtlsState = function (connState) {
+    if (connState === 'new') return 'new';
+    if (connState === 'connecting') return 'connecting';
+    if (connState === 'connected') return 'connected';
+    if (connState === 'failed') return 'failed';
+    if (connState === 'closed') return 'closed';
+    return null;
+  };
+
+  var ensureSctpTransport = function (pc) {
+    if (!pc.sctp) {
+      var sctp = new RTCSctpTransport(pc._dtlsTransport, pc);
+      if (pc.connectionState === 'connected') sctp.state = 'connected';
+      else if (pc.connectionState === 'closed') sctp.state = 'closed';
+      pc.sctp = sctp;
+    }
+    return pc.sctp;
+  };
+
+  var queryCapabilities = function (kind) {
+    var k = String(kind || '');
+    if (k !== 'audio' && k !== 'video') return null;
+    var res = rpc(0, 'getCapabilities', { kind: k });
+    if (!res || !res.ok) return null;
+    if (res.capabilities && typeof res.capabilities === 'object') {
+      return shallowClone(res.capabilities);
+    }
+    return {
+      codecs: Array.isArray(res.codecs) ? shallowClone(res.codecs) : [],
+      headerExtensions: Array.isArray(res.headerExtensions) ? shallowClone(res.headerExtensions) : []
+    };
+  };
+
+  var defaultSendParameters = function () {
+    return {
+      transactionId: 'tx-1',
+      codecs: [],
+      headerExtensions: [],
+      rtcp: { cname: '', reducedSize: true },
+      encodings: [{ active: true }]
+    };
+  };
+
   // --- RTCRtpSender / RTCRtpReceiver / RTCRtpTransceiver ---
   var RTCRtpSender = function RTCRtpSender(track, mid, pc) {
     this.track = track || null;
+    this.transport = pc ? pc._dtlsTransport : null;
     hide(this, '_mid', mid || null);
+    hide(this, '_senderId', mid || ('sender-' + (++senderCounter)));
     hide(this, '_pc', pc || null);
+    hide(this, '_lastParams', null);
   };
+  RTCRtpSender.getCapabilities = queryCapabilities;
   RTCRtpSender.prototype.replaceTrack = function (newTrack) {
-    this.track = newTrack || null;
-    return Promise.resolve();
+    var sender = this;
+    var pc = sender._pc;
+    return new Promise(function (resolve, reject) {
+      var trackId = newTrack ? String(newTrack.id) : '';
+      if (pc) {
+        var res = rpc(pc._pcId, 'replaceTrack', {
+          pcId: pc._pcId,
+          senderId: sender._senderId,
+          trackId: trackId
+        });
+        if (!res || !res.ok) {
+          reject(new Error((res && res.error) || 'replaceTrack failed'));
+          return;
+        }
+      }
+      sender.track = newTrack || null;
+      resolve();
+    });
   };
-  RTCRtpSender.prototype.getParameters = function () { return { encodings: [{}] }; };
-  RTCRtpSender.prototype.setParameters = function () { return Promise.resolve(); };
+  RTCRtpSender.prototype.getParameters = function () {
+    if (this._pc) {
+      var res = rpc(this._pc._pcId, 'getParameters', {
+        pcId: this._pc._pcId,
+        senderId: this._senderId
+      });
+      if (res && res.ok && res.params && typeof res.params === 'object') {
+        this._lastParams = shallowClone(res.params);
+        return shallowClone(res.params);
+      }
+    }
+    return this._lastParams ? shallowClone(this._lastParams) : defaultSendParameters();
+  };
+  RTCRtpSender.prototype.setParameters = function (params) {
+    var sender = this;
+    if (!params || typeof params !== 'object') {
+      return Promise.reject(new TypeError('setParameters requires a parameters object'));
+    }
+    var copy = shallowClone(params);
+    return new Promise(function (resolve, reject) {
+      if (sender._pc) {
+        var res = rpc(sender._pc._pcId, 'setParameters', {
+          pcId: sender._pc._pcId,
+          senderId: sender._senderId,
+          params: copy
+        });
+        if (!res || !res.ok) {
+          reject(new Error((res && res.error) || 'setParameters failed'));
+          return;
+        }
+      }
+      sender._lastParams = copy;
+      resolve();
+    });
+  };
   RTCRtpSender.prototype.getStats = function () {
     return this._pc ? this._pc.getStats() : Promise.resolve(new Map());
   };
 
   var RTCRtpReceiver = function RTCRtpReceiver(track, mid, pc) {
     this.track = track || null;
+    this.transport = pc ? pc._dtlsTransport : null;
     hide(this, '_mid', mid || null);
     hide(this, '_pc', pc || null);
+  };
+  RTCRtpReceiver.getCapabilities = queryCapabilities;
+  RTCRtpReceiver.prototype.getParameters = function () {
+    return {
+      codecs: [],
+      headerExtensions: [],
+      rtcp: { cname: '', reducedSize: true }
+    };
   };
   RTCRtpReceiver.prototype.getStats = function () {
     return this._pc ? this._pc.getStats() : Promise.resolve(new Map());
@@ -317,10 +534,32 @@
     hide(this, '_pc', pc);
   };
   RTCRtpTransceiver.prototype.stop = function () {
+    if (this.stopped) return;
     this.stopped = true;
     this.direction = 'stopped';
+    this.currentDirection = 'stopped';
+    if (this._pc) {
+      rpc(this._pc._pcId, 'stopTransceiver', {
+        pcId: this._pc._pcId,
+        mid: this.mid || ''
+      });
+    }
   };
-  RTCRtpTransceiver.prototype.setCodecPreferences = function () {};
+  RTCRtpTransceiver.prototype.setCodecPreferences = function (codecs) {
+    if (!Array.isArray(codecs)) {
+      throw new TypeError('setCodecPreferences requires an array of RTCRtpCodecCapability');
+    }
+    if (this._pc) {
+      var res = rpc(this._pc._pcId, 'setCodecPreferences', {
+        pcId: this._pc._pcId,
+        mid: this.mid || '',
+        codecs: codecs
+      });
+      if (!res || !res.ok) {
+        throw new Error((res && res.error) || 'setCodecPreferences failed');
+      }
+    }
+  };
 
   // --- RTCDataChannel ---
   var RTCDataChannel = function RTCDataChannel(pc, dcId, init) {
@@ -409,6 +648,14 @@
         tr.direction = item.direction || tr.direction;
         tr.currentDirection = item.currentDirection || null;
         tr.stopped = !!item.stopped;
+        if (item.mid) {
+          tr.mid = item.mid;
+          tr.sender._mid = item.mid;
+          tr.sender._senderId = item.mid;
+          tr.receiver._mid = item.mid;
+        }
+        tr.sender.transport = pc._dtlsTransport;
+        tr.receiver.transport = pc._dtlsTransport;
       } else {
         tr = new RTCRtpTransceiver({
           mid: item.mid || null,
@@ -437,19 +684,35 @@
     return p;
   };
 
+  var normalizeRtcConfig = function (config) {
+    config = config || {};
+    return {
+      iceServers: Array.isArray(config.iceServers) ? shallowClone(config.iceServers) : [],
+      iceTransportPolicy: config.iceTransportPolicy ? String(config.iceTransportPolicy) : 'all',
+      bundlePolicy: config.bundlePolicy ? String(config.bundlePolicy) : 'balanced',
+      rtcpMuxPolicy: config.rtcpMuxPolicy ? String(config.rtcpMuxPolicy) : 'require',
+      iceCandidatePoolSize: typeof config.iceCandidatePoolSize === 'number' ? (config.iceCandidatePoolSize | 0) : 0
+    };
+  };
+
   // --- RTCPeerConnection ---
   var RTCPeerConnection = function RTCPeerConnection(config) {
     initEmitter(this);
-    var iceServers = (config && Array.isArray(config.iceServers)) ? config.iceServers : [];
-    var res = rpc(0, 'createPeerConnection', { iceServers: iceServers });
+    var normalized = normalizeRtcConfig(config);
+    var res = rpc(0, 'createPeerConnection', { iceServers: normalized.iceServers });
     if (!res || !res.ok || !(res.pcId > 0)) {
       throw new Error((res && res.error) || 'Failed to create RTCPeerConnection');
     }
     var pcId = res.pcId | 0;
+    var iceTransport = new RTCIceTransport(this);
+    var dtlsTransport = new RTCDtlsTransport(iceTransport, this);
     hide(this, '_pcId', pcId);
+    hide(this, '_config', normalized);
     hide(this, '_dcs', {});
     hide(this, '_transceivers', []);
     hide(this, '_remoteStreams', {});
+    hide(this, '_iceTransport', iceTransport);
+    hide(this, '_dtlsTransport', dtlsTransport);
 
     this.signalingState = 'stable';
     this.iceGatheringState = 'new';
@@ -475,6 +738,26 @@
     this.ontrack = null;
 
     pcs[pcId] = this;
+  };
+
+  RTCPeerConnection.prototype.getConfiguration = function () {
+    var res = rpc(this._pcId, 'getConfiguration', { pcId: this._pcId });
+    if (res && res.ok && res.config && typeof res.config === 'object') {
+      this._config = normalizeRtcConfig(res.config);
+    }
+    return shallowClone(this._config);
+  };
+
+  RTCPeerConnection.prototype.setConfiguration = function (config) {
+    if (!config || typeof config !== 'object') {
+      throw new TypeError('setConfiguration requires an RTCConfiguration object');
+    }
+    var nextConfig = normalizeRtcConfig(config);
+    var res = rpc(this._pcId, 'setConfiguration', { pcId: this._pcId, config: nextConfig });
+    if (!res || !res.ok) {
+      throw new Error((res && res.error) || 'setConfiguration failed');
+    }
+    this._config = nextConfig;
   };
 
   RTCPeerConnection.prototype.createOffer = function (options, errCb) {
@@ -515,6 +798,7 @@
       if (stored.type === 'offer' || stored.type === 'pranswer') pc.pendingLocalDescription = stored;
       else { pc.currentLocalDescription = stored; pc.pendingLocalDescription = null; }
       if (res.signalingState) pc.signalingState = res.signalingState;
+      if (stored.sdp && stored.sdp.indexOf('m=application') >= 0) ensureSctpTransport(pc);
       syncTransceivers(pc);
     }, okCb, errCb);
   };
@@ -530,6 +814,7 @@
       if (stored.type === 'offer' || stored.type === 'pranswer') pc.pendingRemoteDescription = stored;
       else { pc.currentRemoteDescription = stored; pc.pendingRemoteDescription = null; }
       if (res.signalingState) pc.signalingState = res.signalingState;
+      if (stored.sdp && stored.sdp.indexOf('m=application') >= 0) ensureSctpTransport(pc);
       syncTransceivers(pc);
     }, okCb, errCb);
   };
@@ -543,7 +828,8 @@
       var res = rpc(pc._pcId, 'addIceCandidate', {
         candidate: String(cand.candidate),
         sdpMid: cand.sdpMid !== undefined && cand.sdpMid !== null ? String(cand.sdpMid) : '0',
-        sdpMLineIndex: typeof cand.sdpMLineIndex === 'number' ? cand.sdpMLineIndex : 0
+        sdpMLineIndex: typeof cand.sdpMLineIndex === 'number' ? cand.sdpMLineIndex : 0,
+        usernameFragment: cand.usernameFragment !== undefined && cand.usernameFragment !== null ? String(cand.usernameFragment) : undefined
       });
       if (!res || !res.ok) throw new Error((res && res.error) || 'addIceCandidate failed');
     }, okCb, errCb);
@@ -662,6 +948,7 @@
       negotiated: !!options.negotiated,
       readyState: 'connecting'
     });
+    ensureSctpTransport(this);
     this._dcs[dc.id] = dc;
     return dc;
   };
@@ -687,6 +974,9 @@
     this.connectionState = 'closed';
     this.iceConnectionState = 'closed';
     this.signalingState = 'closed';
+    setTransportState(this._iceTransport, 'closed');
+    setTransportState(this._dtlsTransport, 'closed');
+    if (this.sctp) setTransportState(this.sctp, 'closed');
     for (var id in this._dcs) {
       if (Object.prototype.hasOwnProperty.call(this._dcs, id)) {
         this._dcs[id].readyState = 'closed';
@@ -810,12 +1100,22 @@
       dispatchEv(pc, makeEvent('icecandidate', { candidate: candObj }));
     } else if (kind === 'connectionstatechange') {
       pc.connectionState = ev.state || pc.connectionState;
+      setTransportState(pc._dtlsTransport, mapConnectionToDtlsState(pc.connectionState));
+      if (pc.sctp) {
+        if (pc.connectionState === 'connected') setTransportState(pc.sctp, 'connected');
+        else if (pc.connectionState === 'closed') setTransportState(pc.sctp, 'closed');
+      }
       dispatchEv(pc, makeEvent('connectionstatechange'));
     } else if (kind === 'iceconnectionstatechange') {
       pc.iceConnectionState = ev.state || pc.iceConnectionState;
+      if (pc._iceTransport) setTransportState(pc._iceTransport, pc.iceConnectionState);
       dispatchEv(pc, makeEvent('iceconnectionstatechange'));
     } else if (kind === 'icegatheringstatechange') {
       pc.iceGatheringState = ev.state || pc.iceGatheringState;
+      if (pc._iceTransport && pc._iceTransport.gatheringState !== pc.iceGatheringState) {
+        pc._iceTransport.gatheringState = pc.iceGatheringState;
+        dispatchEv(pc._iceTransport, makeEvent('gatheringstatechange'));
+      }
       dispatchEv(pc, makeEvent('icegatheringstatechange'));
     } else if (kind === 'signalingstatechange') {
       pc.signalingState = ev.state || pc.signalingState;
@@ -823,6 +1123,7 @@
     } else if (kind === 'negotiationneeded') {
       dispatchEv(pc, makeEvent('negotiationneeded'));
     } else if (kind === 'datachannel') {
+      ensureSctpTransport(pc);
       var dcId = ev.dcId | 0;
       var dc = pc._dcs[dcId];
       if (!dc) {
@@ -929,7 +1230,10 @@
     MediaStreamTrack: MediaStreamTrack,
     RTCRtpSender: RTCRtpSender,
     RTCRtpReceiver: RTCRtpReceiver,
-    RTCRtpTransceiver: RTCRtpTransceiver
+    RTCRtpTransceiver: RTCRtpTransceiver,
+    RTCDtlsTransport: RTCDtlsTransport,
+    RTCIceTransport: RTCIceTransport,
+    RTCSctpTransport: RTCSctpTransport
   };
   for (var name in exports) {
     if (Object.prototype.hasOwnProperty.call(exports, name)) {

@@ -169,7 +169,7 @@ let flexCacheBench (iterations: int) =
         let stats = Browser.IncrementalLayout.createStats ()
         let (box, _) =
             Browser.IncrementalLayout.layoutIncremental
-                root 400.0 Map.empty sheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                root 400.0 Map.empty sheet Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
         let rec score (b: Browser.IncrementalLayout.MLayoutBox) =
             scaled b.x + scaled b.y * 3L + scaled b.width * 5L + scaled b.height * 7L
             + (b.children |> List.sumBy score) * 11L
@@ -191,7 +191,7 @@ let gridPlacementBench (iterations: int) =
         let stats = Browser.IncrementalLayout.createStats ()
         let (box, _) =
             Browser.IncrementalLayout.layoutIncremental
-                grid 800.0 Map.empty [] Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                grid 800.0 Map.empty [] Browser.Units.Context.defaults (Browser.IncrementalLayout.emptyLayoutCache ()) stats None None None [] [] [] []
         let mutable score = 0L
         if box.children.Length <> expected.Length then failwith "Missing or unexpected grid item"
         let actual = List.toArray box.children

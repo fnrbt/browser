@@ -96,7 +96,7 @@ let private renderMutableRoot parsed width height (root: Browser.MutableDom.DomN
     let ctx = Browser.StyleService.defaultsContext
     let stats = Browser.LayoutService.createStats()
     let layoutBox, _ =
-        Browser.LayoutService.layoutRoot root (float width) (float height) stylesheet ctx Map.empty stats
+        Browser.LayoutService.layoutRoot root (float width) (float height) stylesheet ctx (Browser.IncrementalLayout.emptyLayoutCache ()) stats
     let cmds = Browser.RenderService.paint layoutBox |> Browser.RenderService.translate
     let window = App.Sim.SimWindow.SimWindow(width, height)
     window.RenderSingle(fun _ _ -> [ Clear Color.white ] @ cmds)
