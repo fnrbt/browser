@@ -526,6 +526,9 @@ let emptyScrollableCmds : ScrollableCmds =
       FrameId = 0L
       Patch = None }
 
+let scrollableStats (s: ScrollableCmds) : int * bool * bool =
+    s.Nodes.Length, s.HasImages, s.HasScrollLayers
+
 let mutable private lastScrollable : (float * ScrollableCmds) option = None
 
 let private stickyDelta
@@ -1474,53 +1477,63 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
     let nodes = finishBufferNodes cmds
     { Nodes = nodes; HasScrollLayers = cmds.HasDynamic; HasImages = hasImages; FrameId = 0L; Patch = None }
 
-and translateScrollable (zoom: float) (ops: DrawOp list) : ScrollableCmds =
+and private buildPatchFromPrev (prevOpt: ScrollableCmds option) (dirty: R.Rect) (bgCol: R.Color) (patchRes: ScrollableCmds) : ScrollableCmds =
+    let fid = allocFrameId ()
+    let patchInfo, prevHasImages =
+        match prevOpt with
+        | Some prev when prev.FrameId > 0L ->
+            let fallbackNodes =
+                match prev.Patch with
+                | Some pp ->
+                    lazy (
+                        let prevFull = pp.Fallback.Value
+                        let prevPatch = resolveNodes 0.0 0.0 pp.PatchNodes
+                        let cp =
+                            Rbt.Renderer.Cmd.Clip(
+                                [ R.MoveTo (R.vec2 (float pp.Dirty.Pos.X) (float pp.Dirty.Pos.Y))
+                                  R.LineTo (R.vec2 (float (pp.Dirty.Pos.X + pp.Dirty.Size.X)) (float pp.Dirty.Pos.Y))
+                                  R.LineTo (R.vec2 (float (pp.Dirty.Pos.X + pp.Dirty.Size.X)) (float (pp.Dirty.Pos.Y + pp.Dirty.Size.Y)))
+                                  R.LineTo (R.vec2 (float pp.Dirty.Pos.X) (float (pp.Dirty.Pos.Y + pp.Dirty.Size.Y)))
+                                  R.Close ],
+                                R.NonZero,
+                                Rbt.Renderer.Cmd.Clear pp.Bg :: prevPatch)
+                        prevFull @ [ StaticCmds [ cp ] ])
+                | None -> lazy prev.Nodes
+            { BaseFrameId = prev.FrameId
+              Dirty = dirty
+              Bg = bgCol
+              PatchNodes = patchRes.Nodes
+              Fallback = fallbackNodes }, prev.HasImages
+        | _ ->
+            { BaseFrameId = 0L
+              Dirty = dirty
+              Bg = bgCol
+              PatchNodes = patchRes.Nodes
+              Fallback = lazy [] }, false
+    { Nodes = patchRes.Nodes
+      HasScrollLayers = patchRes.HasScrollLayers
+      HasImages = patchRes.HasImages || prevHasImages
+      FrameId = fid
+      Patch = Some patchInfo }
+
+and translateScrollableWithPrev (prev: ScrollableCmds option) (zoom: float) (ops: DrawOp list) : ScrollableCmds =
     match ops with
     | [ DrawOp.DamagePatch(x, y, w, h, bg, patchOps) ] ->
-        let fid = allocFrameId ()
         let patchRes = translateScrollableInner zoom patchOps
-        let dirty = R.rect x y w h
-        let bgCol = toColor bg
-        let patchInfo, prevHasImages =
-            match lastScrollable with
-            | Some (prevZoom, prev) when prevZoom = zoom && prev.FrameId > 0L ->
-                let fallbackNodes =
-                    match prev.Patch with
-                    | Some pp ->
-                        lazy (
-                            let prevFull = pp.Fallback.Value
-                            let prevPatch = resolveNodes 0.0 0.0 pp.PatchNodes
-                            let cp =
-                                Rbt.Renderer.Cmd.Clip(
-                                    [ R.MoveTo (R.vec2 (float pp.Dirty.Pos.X) (float pp.Dirty.Pos.Y))
-                                      R.LineTo (R.vec2 (float (pp.Dirty.Pos.X + pp.Dirty.Size.X)) (float pp.Dirty.Pos.Y))
-                                      R.LineTo (R.vec2 (float (pp.Dirty.Pos.X + pp.Dirty.Size.X)) (float (pp.Dirty.Pos.Y + pp.Dirty.Size.Y)))
-                                      R.LineTo (R.vec2 (float pp.Dirty.Pos.X) (float (pp.Dirty.Pos.Y + pp.Dirty.Size.Y)))
-                                      R.Close ],
-                                    R.NonZero,
-                                    Rbt.Renderer.Cmd.Clear pp.Bg :: prevPatch)
-                            prevFull @ [ StaticCmds [ cp ] ])
-                    | None -> lazy prev.Nodes
-                { BaseFrameId = prev.FrameId
-                  Dirty = dirty
-                  Bg = bgCol
-                  PatchNodes = patchRes.Nodes
-                  Fallback = fallbackNodes }, prev.HasImages
-            | _ ->
-                { BaseFrameId = 0L
-                  Dirty = dirty
-                  Bg = bgCol
-                  PatchNodes = patchRes.Nodes
-                  Fallback = lazy [] }, false
-        let res = { Nodes = patchRes.Nodes; HasScrollLayers = patchRes.HasScrollLayers; HasImages = patchRes.HasImages || prevHasImages; FrameId = fid; Patch = Some patchInfo }
-        lastScrollable <- Some (zoom, res)
-        res
+        buildPatchFromPrev prev (R.rect x y w h) (toColor bg) patchRes
     | _ ->
         let fid = allocFrameId ()
         let inner = translateScrollableInner zoom ops
-        let res = { inner with FrameId = fid; Patch = None }
-        lastScrollable <- Some (zoom, res)
-        res
+        { inner with FrameId = fid; Patch = None }
+
+and translateScrollable (zoom: float) (ops: DrawOp list) : ScrollableCmds =
+    let prev =
+        match lastScrollable with
+        | Some (prevZoom, p) when prevZoom = zoom -> Some p
+        | _ -> None
+    let res = translateScrollableWithPrev prev zoom ops
+    lastScrollable <- Some (zoom, res)
+    res
 
 and translateAt (scrollX: float) (scrollY: float) (ops: DrawOp list) : Rbt.Renderer.Cmd list =
     translateScrollableInner 1.0 ops |> resolveForComposition scrollX scrollY
@@ -2371,56 +2384,19 @@ let rec private translateCmdBufRange
     closeTransforms ()
     { Nodes = finishBufferNodes cmds; HasScrollLayers = cmds.HasDynamic; HasImages = hasImages; FrameId = 0L; Patch = None }
 
-/// Phase 2 entry point: translates a flat "DSL1" CmdBufSlice directly into ScrollableCmds
-/// with zero intermediate DrawOp or DrawOp list allocations.
-let translateScrollableFromCmdBuf (zoom: float) (buf: Browser.VmWire.CmdBufSlice) (resolveImage: int -> obj) : ScrollableCmds =
+/// Phase 2 entry point (per-tab isolated): translates a flat "DSL1" CmdBufSlice directly into
+/// ScrollableCmds using an explicit previous frame instead of module-global `lastScrollable`.
+let translateScrollableFromCmdBufWithPrev (prev: ScrollableCmds option) (zoom: float) (buf: Browser.VmWire.CmdBufSlice) (resolveImage: int -> obj) : ScrollableCmds =
     let buildPatch (x: float) (y: float) (w: float) (h: float) (bgCol: R.Color) (patchStart: int) (patchEnd: int) =
-        let fid = allocFrameId ()
         let patchRes = translateCmdBufRange zoom buf resolveImage patchStart patchEnd 0
-        let dirty = R.rect x y w h
-        let patchInfo, prevHasImages =
-            match lastScrollable with
-            | Some (prevZoom, prev) when prevZoom = zoom && prev.FrameId > 0L ->
-                let fallbackNodes =
-                    match prev.Patch with
-                    | Some pp ->
-                        lazy (
-                            let prevFull = pp.Fallback.Value
-                            let prevPatch = resolveNodes 0.0 0.0 pp.PatchNodes
-                            let cp =
-                                Rbt.Renderer.Cmd.Clip(
-                                    [ R.MoveTo (R.vec2 (float pp.Dirty.Pos.X) (float pp.Dirty.Pos.Y))
-                                      R.LineTo (R.vec2 (float (pp.Dirty.Pos.X + pp.Dirty.Size.X)) (float pp.Dirty.Pos.Y))
-                                      R.LineTo (R.vec2 (float (pp.Dirty.Pos.X + pp.Dirty.Size.X)) (float (pp.Dirty.Pos.Y + pp.Dirty.Size.Y)))
-                                      R.LineTo (R.vec2 (float pp.Dirty.Pos.X) (float (pp.Dirty.Pos.Y + pp.Dirty.Size.Y)))
-                                      R.Close ],
-                                    R.NonZero,
-                                    Rbt.Renderer.Cmd.Clear pp.Bg :: prevPatch)
-                            prevFull @ [ StaticCmds [ cp ] ])
-                    | None -> lazy prev.Nodes
-                { BaseFrameId = prev.FrameId
-                  Dirty = dirty
-                  Bg = bgCol
-                  PatchNodes = patchRes.Nodes
-                  Fallback = fallbackNodes }, prev.HasImages
-            | _ ->
-                { BaseFrameId = 0L
-                  Dirty = dirty
-                  Bg = bgCol
-                  PatchNodes = patchRes.Nodes
-                  Fallback = lazy [] }, false
-        let res = { Nodes = patchRes.Nodes; HasScrollLayers = patchRes.HasScrollLayers; HasImages = patchRes.HasImages || prevHasImages; FrameId = fid; Patch = Some patchInfo }
-        lastScrollable <- Some (zoom, res)
-        res
+        buildPatchFromPrev prev (R.rect x y w h) bgCol patchRes
     if (buf.Flags &&& Browser.VmWire.CmdBufFlagIsDamagePatch) <> 0 then
         match Browser.VmWire.cmdBufReadDirtyRect buf with
         | Some (x, y, w, h) -> buildPatch x y w h (cbToColor buf.Background) 0 buf.CmdLen
         | None ->
             let fid = allocFrameId ()
             let inner = translateCmdBufRange zoom buf resolveImage 0 buf.CmdLen 0
-            let res = { inner with FrameId = fid; Patch = None }
-            lastScrollable <- Some (zoom, res)
-            res
+            { inner with FrameId = fid; Patch = None }
     elif buf.CmdLen >= 8 then
         let hdr = Browser.VmWire.cmdBufReadHeader buf 0
         if hdr.OpCode = 58 && 8 + hdr.ByteLen = buf.CmdLen then
@@ -2434,11 +2410,18 @@ let translateScrollableFromCmdBuf (zoom: float) (buf: Browser.VmWire.CmdBufSlice
         else
             let fid = allocFrameId ()
             let inner = translateCmdBufRange zoom buf resolveImage 0 buf.CmdLen 0
-            let res = { inner with FrameId = fid; Patch = None }
-            lastScrollable <- Some (zoom, res)
-            res
+            { inner with FrameId = fid; Patch = None }
     else
         let fid = allocFrameId ()
-        let res = { Nodes = []; HasScrollLayers = false; HasImages = false; FrameId = fid; Patch = None }
-        lastScrollable <- Some (zoom, res)
-        res
+        { Nodes = []; HasScrollLayers = false; HasImages = false; FrameId = fid; Patch = None }
+
+/// Phase 2 entry point: translates a flat "DSL1" CmdBufSlice directly into ScrollableCmds
+/// with zero intermediate DrawOp or DrawOp list allocations.
+let translateScrollableFromCmdBuf (zoom: float) (buf: Browser.VmWire.CmdBufSlice) (resolveImage: int -> obj) : ScrollableCmds =
+    let prev =
+        match lastScrollable with
+        | Some (prevZoom, p) when prevZoom = zoom -> Some p
+        | _ -> None
+    let res = translateScrollableFromCmdBufWithPrev prev zoom buf resolveImage
+    lastScrollable <- Some (zoom, res)
+    res

@@ -23,6 +23,18 @@ let OpOpenEncoded = 14uy
 [<Literal>]
 let OpReset = 15uy
 
+/// Wave 21: tick frame encoded directly as a flat "DSL1" CmdBuf slot.
+[<Literal>]
+let OpTickCmdBuf = 16uy
+
+/// Worker->parent result tags inside Frame/InputFrame/PumpFrame responses.
+/// 0uy remains the legacy DrawOps envelope; 1uy/2uy remain error tags.
+[<Literal>]
+let FrameTagCmdBufShm = 0x44uy
+
+[<Literal>]
+let FrameTagCmdBufInline = 0x45uy
+
 // ============================================================================
 // Phase 2: Flat 8-byte-aligned DisplayList CmdStream + 5 Side-Tables ("DSL1")
 // ============================================================================

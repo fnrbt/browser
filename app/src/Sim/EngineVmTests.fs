@@ -2039,6 +2039,243 @@ let runWasmThreadsWorkers () =
         eprintfn "FAIL engine-vm wasm threads workers: %O" ex
         false
 
+let runCmdBufRoundTrip () =
+    let html = """<!doctype html><title>DSL1 Roundtrip</title>
+        <style>
+          body { margin: 0; background: #f4f6f8; font: 14px sans-serif; color: #1a202c; }
+          .card { margin: 16px; padding: 12px; background: #ffffff; border: 2px solid #336699; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.2); }
+          h1 { margin: 0 0 8px 0; font-size: 18px; color: #0d47a1; }
+          p { margin: 0; line-height: 1.4; }
+        </style>
+        <body><div class="card"><h1>Hello DSL1</h1><p>Flat command buffer round-trip check.</p></div></body>"""
+    let flatten (segments: ArraySegment<byte>[]) (total: int) =
+        let buf = Array.zeroCreate<byte> total
+        let mutable off = 0
+        for seg in segments do
+            if seg.Count > 0 then
+                Buffer.BlockCopy(seg.Array, seg.Offset, buf, off, seg.Count)
+                off <- off + seg.Count
+        buf
+    let resolveImage (_: int) : obj = null
+    try
+        App.EngineVm.configureVm()
+        match App.EngineVm.tryOpenDocument("https://example.invalid/dsl1-a", html),
+              App.EngineVm.tryOpenDocument("https://example.invalid/dsl1-b", html) with
+        | Ok docCmd, Ok docLegacy ->
+            try
+                let cmdBytes = docCmd.TickCmdBufWithSegments(400.0, 300.0, 1.0, 0.0, 0.0, flatten)
+                let legacyBytes = docLegacy.TickBytes(400.0, 300.0, 1.0, 0.0, 0.0)
+                let legacyFrame = App.EngineVm.decodeFrame legacyBytes resolveImage
+                match App.EngineVm.decodeCmdBufFrameSlice 0.0 0.0 cmdBytes 0 cmdBytes.Length with
+                | Error why ->
+                    eprintfn "FAIL engine-vm dsl1 roundtrip: decodeCmdBufFrameSlice failed: %s" why
+                    false
+                | Ok meta ->
+                    let cmdOps = Browser.VmWire.decodeDrawOpsFromCmdBuf meta.CmdBuf resolveImage
+                    let metaMatch =
+                        meta.Title = legacyFrame.Title
+                        && meta.Ready = legacyFrame.Ready
+                        && meta.Background = legacyFrame.Background
+                        && meta.ContentWidth = legacyFrame.ContentWidth
+                        && meta.ContentHeight = legacyFrame.ContentHeight
+                        && meta.ScrollbarWidth = legacyFrame.ScrollbarWidth
+                        && meta.ScrollbarColor = legacyFrame.ScrollbarColor
+                    let opsMatch = cmdOps = legacyFrame.Ops && not cmdOps.IsEmpty
+                    let trCmd = Browser.RenderService.translateScrollableFromCmdBufWithPrev None 1.0 meta.CmdBuf resolveImage
+                    let trLegacy = Browser.RenderService.translateScrollableWithPrev None 1.0 legacyFrame.Ops
+                    let nCmd, imgCmd, layersCmd = Browser.RenderService.scrollableStats trCmd
+                    let nLeg, imgLeg, layersLeg = Browser.RenderService.scrollableStats trLegacy
+                    let trMatch =
+                        nCmd = nLeg && imgCmd = imgLeg && layersCmd = layersLeg
+                    if metaMatch && opsMatch && trMatch then
+                        printfn "PASS engine-vm dsl1 roundtrip: %d ops, metadata + DrawOp + translateScrollable parity" cmdOps.Length
+                        true
+                    else
+                        eprintfn "FAIL engine-vm dsl1 roundtrip: meta=%b ops=%b (%d vs %d) tr=%b (%d vs %d)"
+                            metaMatch opsMatch cmdOps.Length legacyFrame.Ops.Length trMatch nCmd nLeg
+                        false
+            finally
+                docCmd.Dispose()
+                docLegacy.Dispose()
+        | Error why, _ | _, Error why ->
+            eprintfn "FAIL engine-vm dsl1 roundtrip: %s" why
+            false
+    with ex ->
+        eprintfn "FAIL engine-vm dsl1 roundtrip: %O" ex
+        false
+
+let runWebRtcMediaLoopback () =
+    let hasNonUniformPixels (fb: Rbt.Renderer.Types.Framebuffer) =
+        let total = fb.W * fb.H
+        if total <= 1 then false
+        else
+            let span = fb.Px.Span
+            let first = span.[0]
+            let mutable differs = false
+            let mutable i = 1
+            while not differs && i < total do
+                if span.[i] <> first then differs <- true
+                i <- i + 1
+            differs
+    let source = """<!doctype html><title>pending</title><body><video id="remote" autoplay muted style="width:320px;height:240px"></video>
+        <script>
+        window.__rtcMediaState = 'init';
+        window.__rtcMediaError = '';
+        window.__rtcRemoteNodeId = 0;
+        window.__rtcMediaCleanup = function () {};
+        (async function () {
+          try {
+            var v = document.getElementById('remote');
+            window.__rtcRemoteNodeId = (typeof v.__browserNodeId === 'function') ? v.__browserNodeId() : 0;
+            var stream = await navigator.mediaDevices.getUserMedia({
+              video: { width: 320, height: 240, frameRate: 15 },
+              audio: true,
+              synthetic: true
+            });
+            if (!stream || stream.getVideoTracks().length < 1 || stream.getAudioTracks().length < 1) {
+              throw new Error('missing synthetic A/V tracks');
+            }
+            var pc1 = new RTCPeerConnection({ iceServers: [] });
+            var pc2 = new RTCPeerConnection({ iceServers: [] });
+            var videoTransceiver = null;
+            stream.getTracks().forEach(function (track) {
+              var sender = pc1.addTrack(track, stream);
+              if (track.kind === 'video' && typeof pc1.getTransceivers === 'function') {
+                var tx = pc1.getTransceivers();
+                for (var i = 0; i < tx.length; i++) {
+                  if (tx[i].sender === sender) videoTransceiver = tx[i];
+                }
+              }
+            });
+            if (typeof RTCRtpSender !== 'undefined' && typeof RTCRtpSender.getCapabilities === 'function' && videoTransceiver && typeof videoTransceiver.setCodecPreferences === 'function') {
+              var caps = RTCRtpSender.getCapabilities('video');
+              if (caps && Array.isArray(caps.codecs)) {
+                var vp9 = caps.codecs.filter(function (c) { return /vp9/i.test(c.mimeType || ''); });
+                var vp8 = caps.codecs.filter(function (c) { return /vp8/i.test(c.mimeType || ''); });
+                if (vp9.length > 0) videoTransceiver.setCodecPreferences(vp9.concat(vp8));
+                else if (vp8.length > 0) videoTransceiver.setCodecPreferences(vp8);
+              }
+            }
+            var gotText = '';
+            var gotBin = '';
+            var dc1 = pc1.createDataChannel('smoke', { ordered: true });
+            pc1.onicecandidate = function (e) { if (e.candidate) pc2.addIceCandidate(e.candidate); };
+            pc2.onicecandidate = function (e) { if (e.candidate) pc1.addIceCandidate(e.candidate); };
+            pc2.ontrack = function (e) {
+              if (e.streams && e.streams[0] && v.srcObject !== e.streams[0]) {
+                v.srcObject = e.streams[0];
+              }
+            };
+            pc2.ondatachannel = function (e) {
+              var dc2 = e.channel;
+              dc2.binaryType = 'arraybuffer';
+              dc2.onmessage = function (m) {
+                if (typeof m.data === 'string') dc2.send('ack:' + m.data);
+                else if (m.data instanceof ArrayBuffer) gotBin = Array.prototype.join.call(new Uint8Array(m.data), ',');
+              };
+            };
+            dc1.onopen = function () {
+              dc1.send('ping');
+              dc1.send(new Uint8Array([9, 8, 7]).buffer);
+            };
+            dc1.onmessage = function (m) { gotText = String(m.data); };
+            window.__rtcMediaCleanup = function () {
+              try { pc1.close(); } catch (_) {}
+              try { pc2.close(); } catch (_) {}
+              try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (_) {}
+            };
+            var offer = await pc1.createOffer();
+            await pc1.setLocalDescription(offer);
+            await pc2.setRemoteDescription(offer);
+            var answer = await pc2.createAnswer();
+            await pc2.setLocalDescription(answer);
+            await pc1.setRemoteDescription(answer);
+            window.__rtcMediaPollBusy = false;
+            window.__rtcMediaCheck = function () {
+              if (window.__rtcMediaPollBusy || window.__rtcMediaState !== 'negotiated') return;
+              if (gotText !== 'ack:ping' || gotBin !== '9,8,7') return;
+              window.__rtcMediaPollBusy = true;
+              Promise.all([pc1.getStats(), pc2.getStats()]).then(function (pair) {
+                var s1 = pair[0], s2 = pair[1];
+                var audioSent = 0, videoSent = 0, audioRecv = 0, videoRecv = 0, framesDecoded = 0, hasDc = false;
+                s1.forEach(function (entry) {
+                  if (entry.type === 'outbound-rtp') {
+                    var k = entry.kind || entry.mediaType || '';
+                    if (k === 'audio') audioSent = Math.max(audioSent, entry.bytesSent || 0);
+                    if (k === 'video') videoSent = Math.max(videoSent, entry.bytesSent || 0);
+                  }
+                  if (entry.type === 'data-channel' && entry.label === 'smoke') hasDc = true;
+                });
+                s2.forEach(function (entry) {
+                  if (entry.type === 'inbound-rtp') {
+                    var k = entry.kind || entry.mediaType || '';
+                    if (k === 'audio') audioRecv = Math.max(audioRecv, entry.bytesReceived || 0);
+                    if (k === 'video') {
+                      videoRecv = Math.max(videoRecv, entry.bytesReceived || 0);
+                      framesDecoded = Math.max(framesDecoded, entry.framesDecoded || 0);
+                    }
+                  }
+                });
+                if (hasDc && audioSent > 0 && videoSent > 0 && audioRecv > 0 && videoRecv > 0 && framesDecoded > 0) {
+                  window.__rtcMediaState = 'ok';
+                }
+                window.__rtcMediaPollBusy = false;
+              }).catch(function (e) {
+                window.__rtcMediaError = String(e && e.stack ? e.stack : e);
+                window.__rtcMediaState = 'fail';
+                window.__rtcMediaPollBusy = false;
+              });
+            };
+            window.__rtcMediaState = 'negotiated';
+          } catch (e) {
+            window.__rtcMediaError = String(e && e.stack ? e.stack : e);
+            window.__rtcMediaState = 'fail';
+          }
+        })();
+        </script></body>"""
+    try
+        App.EngineVm.configureVm()
+        match App.EngineVm.tryOpenDocument("https://example.invalid/webrtc-media-loopback", source) with
+        | Error why -> failwith why
+        | Ok doc ->
+            try
+                let sw = Diagnostics.Stopwatch.StartNew()
+                let mutable st = doc.EvaluateString("String(window.__rtcMediaState)")
+                let mutable frameOk = false
+                while (st <> "ok" || not frameOk) && st <> "fail" && sw.ElapsedMilliseconds < 12000L do
+                    doc.Pump()
+                    doc.Tick(320.0, 240.0, 1.0, 0.0, 0.0) |> ignore
+                    if st = "negotiated" then
+                        doc.EvaluateString("if (typeof window.__rtcMediaCheck === 'function') window.__rtcMediaCheck(); 'ok'") |> ignore
+                    if st = "ok" then
+                        let nodeId =
+                            match Int32.TryParse(doc.EvaluateString("String(window.__rtcRemoteNodeId)")) with
+                            | true, id -> id
+                            | _ -> 0
+                        if nodeId > 0 then
+                            match Platform.VideoDecode.getFramebuffers() with
+                            | Some fbs ->
+                                match fbs.TryGetValue(nodeId) with
+                                | true, fb when fb.W > 0 && fb.H > 0 && hasNonUniformPixels fb -> frameOk <- true
+                                | _ -> ()
+                            | None -> ()
+                    if (st <> "ok" || not frameOk) && st <> "fail" then
+                        Threading.Thread.Sleep 25
+                    st <- doc.EvaluateString("String(window.__rtcMediaState)")
+                if st = "ok" && frameOk then
+                    printfn "PASS engine-vm webrtc media loopback: VP9/VP8 + Opus + DataChannel + srcObject non-uniform video frame"
+                    true
+                else
+                    let err = doc.EvaluateString("String(window.__rtcMediaError)")
+                    eprintfn "FAIL engine-vm webrtc media loopback: state=%s frameOk=%b error=%s" st frameOk err
+                    false
+            finally
+                try doc.EvaluateString("window.__rtcMediaCleanup(); 'ok'") |> ignore with _ -> ()
+                doc.Dispose()
+    with ex ->
+        eprintfn "FAIL engine-vm webrtc media loopback: %O" ex
+        false
+
 let runWebRtcLoopback () =
     let source = """<!doctype html><title>pending</title><body><video id="v" autoplay muted></video>
         <script>
@@ -3103,7 +3340,7 @@ let runDomBindings () =
                     for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom bindings: %s" failure
                     false
             finally doc.Dispose()
-        bindings && runCanvas () && runResizeObserver () && runBatch50BrowserSpeedAndCompat () && runTextEditing () && runPageConsole () && runErrorEvents () && runWptUrl () && runWptImportMaps () && runWasmThreadsWorkers () && runWebRtcLoopback ()
+        bindings && runCanvas () && runResizeObserver () && runBatch50BrowserSpeedAndCompat () && runTextEditing () && runPageConsole () && runErrorEvents () && runWptUrl () && runWptImportMaps () && runWasmThreadsWorkers () && runWebRtcLoopback () && runCmdBufRoundTrip () && runWebRtcMediaLoopback ()
     with ex ->
         eprintfn "FAIL engine-vm dom bindings: %s" ex.Message
         false

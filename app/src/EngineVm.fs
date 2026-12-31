@@ -136,6 +136,27 @@ let private encodeTickRequest (width: float) (height: float) (scale: float) (scr
         Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(33, 8), scrollY)
         buf
 
+/// Host-only fast encoder for OpTickCmdBuf (16uy): exact 41-byte request without MemoryStream.
+let encodeTickCmdBufRequest (width: float) (height: float) (scale: float) (scrollX: float) (scrollY: float) : byte[] =
+    if not BitConverter.IsLittleEndian then
+        encodeRequest (fun w ->
+            w.Byte (int Browser.VmWire.OpTickCmdBuf)
+            Browser.VmWire.writeFloat w width
+            Browser.VmWire.writeFloat w height
+            Browser.VmWire.writeFloat w scale
+            Browser.VmWire.writeFloat w scrollX
+            Browser.VmWire.writeFloat w scrollY)
+    else
+        let buf = GC.AllocateUninitializedArray<byte>(41)
+        let span = buf.AsSpan()
+        span.[0] <- Browser.VmWire.OpTickCmdBuf
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(1, 8), width)
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(9, 8), height)
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(17, 8), scale)
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(25, 8), scrollX)
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(33, 8), scrollY)
+        buf
+
 /// The caller supplies a fresh renderer world. The build step exercises the same
 /// operation after capture, before the staged image is published.
 let private runStaticOracle thunk html css width height =
@@ -321,7 +342,9 @@ type Frame =
       ScrollbarWidth: float
       ScrollbarColor: (Browser.DrawOp.Color * Browser.DrawOp.Color) option
       Ready: bool
-      FiniteAnimationRemainingMs: int }
+      FiniteAnimationRemainingMs: int
+      CmdBuf: Browser.VmWire.CmdBufSlice option
+      CmdBufOpCount: int }
 
 /// Phase 2/3 zero-DrawOp frame metadata backed by a validated "DSL1" CmdBufSlice.
 type FrameMetadata =
@@ -422,7 +445,8 @@ let internal decodeFrameSliceWithCache (scrollX: float) (scrollY: float) (previo
             { Ops = ops; OpsUnchanged = opsUnchanged; ScrollX = scrollX; ScrollY = scrollY
               ContentWidth = w; ContentHeight = h
               Title = title; Background = color; ScrollbarWidth = scrollbarWidth; ScrollbarColor = scrollbarColor; Ready = ready
-              FiniteAnimationRemainingMs = finiteAnimRemainingMs }
+              FiniteAnimationRemainingMs = finiteAnimRemainingMs
+              CmdBuf = None; CmdBufOpCount = 0 }
         | 1 | 2 ->
             let why = r.ReadString()
             if r.Pos <> r.End then failwith "Trailing VM document response bytes"
@@ -901,6 +925,22 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         viewport <- width, height, scale
         Document.Activate this
         let request = encodeTickRequest width height scale scrollX scrollY
+        let chain = Document.CallRawChain(this, request)
+        try
+            match Browser.SharedMemory.withImmutableBufferChainSegments chain consume with
+            | Some result ->
+                App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmChainRead
+                result
+            | None -> failwithf "VM document response chain %d disappeared" chain
+        finally
+            Browser.SharedMemory.releaseImmutableBufferChain chain |> ignore
+
+    /// Runs an OpTickCmdBuf (16uy) tick and passes the response chain's raw segments to `consume`
+    /// before releasing the chain, avoiding flattening multi-segment chains into a temporary array.
+    member _.TickCmdBufWithSegments(width: float, height: float, scale: float, scrollX: float, scrollY: float, consume: ArraySegment<byte>[] -> int -> 'T) : 'T =
+        viewport <- width, height, scale
+        Document.Activate this
+        let request = encodeTickCmdBufRequest width height scale scrollX scrollY
         let chain = Document.CallRawChain(this, request)
         try
             match Browser.SharedMemory.withImmutableBufferChainSegments chain consume with

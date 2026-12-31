@@ -153,10 +153,13 @@ let private parseIceUrl (url: string) (username: string) (credential: string) (a
                 if addrs.Length > 0 then
                     let ep = IPEndPoint(addrs.[0], port)
                     if isTurn || isTurns then
+                        let turnTransport =
+                            if useTls then TurnTransport.Tls
+                            elif wantTcp then TurnTransport.Tcp
+                            else TurnTransport.Udp
                         if wantTcp && not useTls then
                             accTurnTcp.Add(trimmed)
-                            eprintfn "[WebRtcManager] TURN ?transport=tcp parsed for %s:%d (TurnServerConfig currently exposes IsTls only; plaintext TCP requires rbt-webrtc TurnClient update)" host port
-                        accTurn.Add({ Endpoint = ep; Username = username; Password = credential; IsTls = useTls })
+                        accTurn.Add({ Endpoint = ep; Username = username; Password = credential; IsTls = useTls; Transport = turnTransport })
                     else
                         accStun.Add(ep)
             with _ -> ()
@@ -408,6 +411,9 @@ let private defaultConfigurationJson (iceServers: string list) : Json.JsonValue 
         "rtcpMuxPolicy", jStr "require"
         "iceCandidatePoolSize", jInt 0
     ]
+
+let private defaultCapabilitiesJsep =
+    lazy (JsepSession(JsepConfig.createDefault { Algorithm = "sha-256"; Value = "" }))
 
 let private tryGetStringList (el: Json.JsonValue) (name: string) =
     Json.tryProp name el
@@ -772,7 +778,12 @@ type Session(?onReady: unit -> unit) =
                                     | Platform.LiveVideoCodec.VideoCodec.VP8 -> Codec.VP8
                                     | Platform.LiveVideoCodec.VideoCodec.VP9 -> Codec.VP9
                                     | Platform.LiveVideoCodec.VideoCodec.H264 -> Codec.H264
-                                peer.SendVideoFrame(mid, rtpCodec, bytes, ts, isKeyframe) |> ignore
+                                let effectiveMid =
+                                    peer.GetTransceivers()
+                                    |> List.tryPick (fun t ->
+                                        if t.LocalTrackId = Some track.TrackId && not t.Stopped then t.Mid else None)
+                                    |> Option.defaultValue mid
+                                peer.SendVideoFrame(effectiveMid, rtpCodec, bytes, ts, isKeyframe) |> ignore
                             | None -> ()
 
             let th = Thread(fun () ->
@@ -833,7 +844,12 @@ type Session(?onReady: unit -> unit) =
                         for kv in track.AttachedPeers do
                             let peer, mid, _ = kv.Value
                             if peer.ConnectionState = PeerConnectionState.Connected then
-                                peer.SendAudioFrame(mid, opusBytes, ts) |> ignore
+                                let effectiveMid =
+                                    peer.GetTransceivers()
+                                    |> List.tryPick (fun t ->
+                                        if t.LocalTrackId = Some track.TrackId && not t.Stopped then t.Mid else None)
+                                    |> Option.defaultValue mid
+                                peer.SendAudioFrame(effectiveMid, opusBytes, ts) |> ignore
                     | None -> ()
 
             let usedMic =
@@ -898,6 +914,28 @@ type Session(?onReady: unit -> unit) =
             try (peer :> IDisposable).Dispose() with _ -> ()
             invalidOp "RTC session is closed or its peer limit has been reached"
         id
+
+    let syncAttachedPeers (pcId: int) (recd: PeerRecord) =
+        for t in recd.Peer.GetTransceivers() do
+            match t.LocalTrackId, t.Mid with
+            | Some tid, Some mid when not (String.IsNullOrWhiteSpace mid) ->
+                match localTracks.TryGetValue(tid) with
+                | true, lt ->
+                    let codec =
+                        if t.Kind = MediaKind.Video then pickPreferredVideoCodec t
+                        else Platform.LiveVideoCodec.VideoCodec.VP8
+                    match lt.AttachedPeers.TryGetValue(pcId) with
+                    | true, (_, oldMid, oldCodec) when oldMid = mid && oldCodec = codec -> ()
+                    | true, (_, _, oldCodec) ->
+                        lt.AttachedPeers.[pcId] <- (recd.Peer, mid, codec)
+                        if t.Kind = MediaKind.Video && oldCodec <> codec then
+                            match lt.VideoEncoders.TryRemove(pcId) with
+                            | true, stale -> try (stale :> IDisposable).Dispose() with _ -> ()
+                            | _ -> ()
+                    | false, _ ->
+                        lt.AttachedPeers.[pcId] <- (recd.Peer, mid, codec)
+                | _ -> ()
+            | _ -> ()
 
     member _.TryPeekEvent() =
         lock eventLock (fun () -> if rtcEvents.Count = 0 then None else Some (rtcEvents.Peek()))
@@ -1029,7 +1067,9 @@ type Session(?onReady: unit -> unit) =
                 | Some recd ->
                     let iceRestart = tryGetBool root "iceRestart" |> Option.defaultValue false
                     match recd.Peer.CreateOffer(iceRestart) with
-                    | Ok d -> jObj [ "ok", jBool true; "type", jStr (sdpTypeStr d.Type); "sdp", jStr d.Sdp ]
+                    | Ok d ->
+                        syncAttachedPeers pcId recd
+                        jObj [ "ok", jBool true; "type", jStr (sdpTypeStr d.Type); "sdp", jStr d.Sdp ]
                     | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
 
             | "createAnswer" ->
@@ -1037,7 +1077,9 @@ type Session(?onReady: unit -> unit) =
                 | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
                 | Some recd ->
                     match recd.Peer.CreateAnswer() with
-                    | Ok d -> jObj [ "ok", jBool true; "type", jStr (sdpTypeStr d.Type); "sdp", jStr d.Sdp ]
+                    | Ok d ->
+                        syncAttachedPeers pcId recd
+                        jObj [ "ok", jBool true; "type", jStr (sdpTypeStr d.Type); "sdp", jStr d.Sdp ]
                     | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
 
             | "setLocalDescription" ->
@@ -1050,7 +1092,9 @@ type Session(?onReady: unit -> unit) =
                     | Error e -> jObj [ "ok", jBool false; "error", jStr e ]
                     | Ok st ->
                         match recd.Peer.SetLocalDescription(st, sdp) with
-                        | Ok () -> jObj [ "ok", jBool true; "signalingState", jStr (signalingStateStr recd.Peer.SignalingState) ]
+                        | Ok () ->
+                            syncAttachedPeers pcId recd
+                            jObj [ "ok", jBool true; "signalingState", jStr (signalingStateStr recd.Peer.SignalingState) ]
                         | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
 
             | "setRemoteDescription" ->
@@ -1063,7 +1107,9 @@ type Session(?onReady: unit -> unit) =
                     | Error e -> jObj [ "ok", jBool false; "error", jStr e ]
                     | Ok st ->
                         match recd.Peer.SetRemoteDescription(st, sdp) with
-                        | Ok () -> jObj [ "ok", jBool true; "signalingState", jStr (signalingStateStr recd.Peer.SignalingState) ]
+                        | Ok () ->
+                            syncAttachedPeers pcId recd
+                            jObj [ "ok", jBool true; "signalingState", jStr (signalingStateStr recd.Peer.SignalingState) ]
                         | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
 
             | "addIceCandidate" ->
@@ -1252,52 +1298,60 @@ type Session(?onReady: unit -> unit) =
                 match peerRec () with
                 | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
                 | Some recd ->
-                    let mid = tryGetString root "mid" |> Option.defaultValue "0"
-                    match recd.Peer.GetTransceivers() |> List.tryFind (fun t -> t.Mid = Some mid) with
-                    | None -> jObj [ "ok", jBool false; "error", jStr $"NotFoundError: Transceiver '{mid}' not found" ]
-                    | Some t ->
-                        let available = if t.Kind = MediaKind.Audio then DefaultCodecs.audio else DefaultCodecs.video
-                        let resolved = ResizeArray<CodecCapability>()
+                    let requestedMid = tryGetString root "mid" |> Option.defaultValue "" |> fun s -> s.Trim()
+                    let mimeTypes =
                         match tryGetProp root "codecs" with
                         | Some (Json.Array reqCodecs) ->
-                            for item in reqCodecs do
-                                let mime = tryGetString item "mimeType" |> Option.defaultValue ""
-                                let name =
-                                    let slash = mime.IndexOf('/')
-                                    if slash >= 0 then mime.[slash + 1..] else mime
-                                let fmtp = tryGetString item "sdpFmtpLine"
-                                let matchOpt =
-                                    available
-                                    |> List.tryFind (fun c ->
-                                        c.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
-                                        && (match fmtp, c.Fmtp with
-                                            | Some f, Some cf -> cf.Equals(f, StringComparison.OrdinalIgnoreCase)
-                                            | None, _ -> true
-                                            | _ -> false))
-                                    |> Option.orElseWith (fun () ->
-                                        available |> List.tryFind (fun c -> c.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
-                                match matchOpt with
-                                | Some cap ->
-                                    resolved.Add(cap)
-                                    // Keep associated RTX codec alongside preferred video codec when present.
-                                    match available |> List.tryFind (fun r -> r.AssociatedPt = Some cap.PayloadType) with
-                                    | Some rtx -> resolved.Add(rtx)
-                                    | None -> ()
-                                | None -> ()
-                        | _ -> ()
-                        let prefs = resolved |> Seq.distinctBy (fun c -> c.PayloadType) |> Seq.toList
-                        t.CodecPreferences <- prefs
-                        if t.Kind = MediaKind.Video && not (List.isEmpty prefs) then
-                            let newCodec = pickPreferredVideoCodec t
-                            for kv in localTracks do
-                                match kv.Value.AttachedPeers.TryGetValue(pcId) with
-                                | true, (p, m, oldCodec) when m = mid && oldCodec <> newCodec ->
-                                    kv.Value.AttachedPeers.[pcId] <- (p, m, newCodec)
-                                    match kv.Value.VideoEncoders.TryRemove(pcId) with
-                                    | true, stale -> try (stale :> IDisposable).Dispose() with _ -> ()
+                            [ for item in reqCodecs do
+                                match tryGetString item "mimeType" with
+                                | Some m when not (String.IsNullOrWhiteSpace m) -> yield m
+                                | _ -> () ]
+                        | _ -> []
+                    let wantKindOpt =
+                        if mimeTypes |> List.exists (fun m -> m.Trim().ToLowerInvariant().Contains("video/")) then Some MediaKind.Video
+                        elif mimeTypes |> List.exists (fun m -> m.Trim().ToLowerInvariant().Contains("audio/")) then Some MediaKind.Audio
+                        else None
+                    let transceivers = recd.Peer.GetTransceivers()
+                    let matchedTransceiver =
+                        (if requestedMid <> "" then transceivers |> List.tryFind (fun t -> t.Mid = Some requestedMid) else None)
+                        |> Option.orElseWith (fun () ->
+                            match wantKindOpt with
+                            | Some wk -> transceivers |> List.tryFind (fun t -> not t.Stopped && t.Kind = wk)
+                            | None ->
+                                if requestedMid = "" then transceivers |> List.tryFind (fun t -> not t.Stopped)
+                                else None)
+                    match matchedTransceiver with
+                    | None -> jObj [ "ok", jBool false; "error", jStr $"NotFoundError: Transceiver '{requestedMid}' not found" ]
+                    | Some t ->
+                        let setResult =
+                            match t.Mid with
+                            | Some actualMid when not (String.IsNullOrWhiteSpace actualMid) ->
+                                recd.Peer.JsepSession.SetCodecPreferencesByMime(actualMid, mimeTypes)
+                            | _ ->
+                                let supported = recd.Peer.JsepSession.GetCapabilities t.Kind
+                                let filtered = DefaultCodecs.filterByMimeTypes supported mimeTypes
+                                if not (List.isEmpty mimeTypes) && List.isEmpty filtered then
+                                    Error (SignalingError $"No supported codecs matched preferences for transceiver kind %A{t.Kind}")
+                                else
+                                    t.CodecPreferences <- filtered
+                                    Ok ()
+                        match setResult with
+                        | Error e ->
+                            jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
+                        | Ok () ->
+                            let prefs = t.CodecPreferences
+                            let respMid = t.Mid |> Option.defaultValue ""
+                            if t.Kind = MediaKind.Video && not (List.isEmpty prefs) then
+                                let newCodec = pickPreferredVideoCodec t
+                                for kv in localTracks do
+                                    match kv.Value.AttachedPeers.TryGetValue(pcId) with
+                                    | true, (p, m, oldCodec) when (m = respMid || t.LocalTrackId = Some kv.Key) && oldCodec <> newCodec ->
+                                        kv.Value.AttachedPeers.[pcId] <- (p, m, newCodec)
+                                        match kv.Value.VideoEncoders.TryRemove(pcId) with
+                                        | true, stale -> try (stale :> IDisposable).Dispose() with _ -> ()
+                                        | _ -> ()
                                     | _ -> ()
-                                | _ -> ()
-                        jObj [ "ok", jBool true; "mid", jStr mid; "count", jInt prefs.Length ]
+                            jObj [ "ok", jBool true; "mid", jStr respMid; "count", jInt prefs.Length ]
 
             | "stopTransceiver" ->
                 match peerRec () with
@@ -1318,8 +1372,12 @@ type Session(?onReady: unit -> unit) =
 
             | "getCapabilities" ->
                 let kindStr = (tryGetString root "kind" |> Option.defaultValue "video").Trim().ToLowerInvariant()
-                let caps = if kindStr = "audio" then DefaultCodecs.audio else DefaultCodecs.video
-                let capKind = if kindStr = "audio" then "audio" else "video"
+                let kind, capKind = if kindStr = "audio" then MediaKind.Audio, "audio" else MediaKind.Video, "video"
+                let jsep =
+                    match peerRec () with
+                    | Some recd -> recd.Peer.JsepSession
+                    | None -> defaultCapabilitiesJsep.Value
+                let caps = jsep.GetCapabilities(kind)
                 let codecsArr = Json.Array [ for c in caps -> codecCapabilityToJson capKind c ]
                 let extArr = Json.Array [ for (_, uri) in DefaultCodecs.extmaps -> Json.Object [ "uri", jStr uri ] ]
                 jObj [ "ok", jBool true; "codecs", codecsArr; "headerExtensions", extArr ]
@@ -1527,6 +1585,8 @@ type Session(?onReady: unit -> unit) =
                             elif lt.PreviewVideoSessionId > 0 then
                                 Platform.VideoDecode.rebindVideoNode lt.PreviewVideoSessionId nodeId
                             lt.PreviewNodeId <- nodeId
+                            if nodeId > 0 && not lt.Stopped then
+                                startLocalVideoLoop lt
                         | _ -> ()
                 jObj [ "ok", jBool true ]
 

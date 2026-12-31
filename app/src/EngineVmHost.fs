@@ -420,12 +420,17 @@ let private encodeStringPayload (text: string) =
 
 type private ILiveSession =
     abstract NotifyReady: unit -> unit
-    abstract HasPendingHostLoads: bool
+    abstract NotifyImageSettled: url: string -> unit
+    abstract NotifyResourceBurstReady: bypassCoalesce: bool -> unit
+    abstract NotifyVideoReady: unit -> unit
+    abstract HasPendingImage: url: string -> bool
+    abstract HasPendingAnyHostLoad: bool
 
 let private cachedWebFonts = Collections.Concurrent.ConcurrentDictionary<string, int64 * int * byte[]>(StringComparer.Ordinal)
 let private liveSessions = Collections.Concurrent.ConcurrentDictionary<int64, WeakReference<ILiveSession>>()
 let mutable private nextLiveSessionId = 0L
 let mutable private imageHooksInstalled = 0
+let mutable private videoHooksInstalled = 0
 
 let private notifyLiveSessions () =
     for kv in liveSessions do
@@ -435,23 +440,55 @@ let private notifyLiveSessions () =
             let mutable ignored = Unchecked.defaultof<WeakReference<ILiveSession>>
             liveSessions.TryRemove(kv.Key, &ignored) |> ignore
 
+let private notifyLiveSessionsForHostLoad () =
+    for kv in liveSessions do
+        match kv.Value.TryGetTarget() with
+        | true, session ->
+            if session.HasPendingAnyHostLoad then
+                session.NotifyResourceBurstReady(false)
+        | false, _ ->
+            let mutable ignored = Unchecked.defaultof<WeakReference<ILiveSession>>
+            liveSessions.TryRemove(kv.Key, &ignored) |> ignore
+
+let private notifyLiveSessionsForUrl (url: string) =
+    for kv in liveSessions do
+        match kv.Value.TryGetTarget() with
+        | true, session ->
+            if session.HasPendingImage url then
+                session.NotifyImageSettled url
+        | false, _ ->
+            let mutable ignored = Unchecked.defaultof<WeakReference<ILiveSession>>
+            liveSessions.TryRemove(kv.Key, &ignored) |> ignore
+
+let private notifyLiveSessionsForVideo () =
+    for kv in liveSessions do
+        match kv.Value.TryGetTarget() with
+        | true, session -> session.NotifyVideoReady()
+        | false, _ ->
+            let mutable ignored = Unchecked.defaultof<WeakReference<ILiveSession>>
+            liveSessions.TryRemove(kv.Key, &ignored) |> ignore
+
 let private ensureImageHooksInstalled () =
     if Interlocked.CompareExchange(&imageHooksInstalled, 1, 0) = 0 then
         let prevReady = Browser.ImageLoader.onResourceReady
         Browser.ImageLoader.onResourceReady <- (fun () ->
             try prevReady () with _ -> ()
-            notifyLiveSessions ())
+            notifyLiveSessionsForHostLoad ())
         let prevSettled = Browser.ImageLoader.onLoadSettled
         Browser.ImageLoader.onLoadSettled <- (fun url ->
             try prevSettled url with _ -> ()
-            notifyLiveSessions ())
+            notifyLiveSessionsForUrl url)
+
+let private ensureVideoHooksInstalled () =
+    if Interlocked.CompareExchange(&videoHooksInstalled, 1, 0) = 0 then
+        Platform.VideoDecode.init notifyLiveSessionsForVideo
 
 let hasAnyPendingLiveResourceLoads () : bool =
     let mutable anyPending = false
     for kv in liveSessions do
         match kv.Value.TryGetTarget() with
         | true, session ->
-            if session.HasPendingHostLoads then anyPending <- true
+            if session.HasPendingAnyHostLoad then anyPending <- true
         | false, _ ->
             let mutable ignored = Unchecked.defaultof<WeakReference<ILiveSession>>
             liveSessions.TryRemove(kv.Key, &ignored) |> ignore
@@ -465,6 +502,7 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     let canvases = Browser.CanvasRaster.Session()
     let imageUrls = Dictionary<string, int>(StringComparer.Ordinal)
     let pendingImages = Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal)
+    let settledImages = Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal)
     let scriptFetches = Collections.Concurrent.ConcurrentDictionary<string, Threading.Tasks.Task<byte[] * string>>(StringComparer.Ordinal)
     let replayScriptFetches = Collections.Concurrent.ConcurrentDictionary<string, Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse>>(StringComparer.Ordinal)
     // Script completion returns a borrowed body, unlike one-shot fetch/image transfers.
@@ -487,17 +525,49 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     // keyed by DOM nodeId -> (frameHandle in videoFrames, Framebuffer ref).
     let webRtcVideoHandles = Collections.Concurrent.ConcurrentDictionary<int, int * Framebuffer>()
     let webRtcSyncGate = obj()
+    let mutable webRtcFramesDirty = 0
+    let mutable hasPolledMediaNode = false
+    let mutable resourceWakeScheduled = 0
     let mutable disposed = false
-    let syncWebRtcVideoFrames () =
+    let resourceWakeTimer =
+        new Threading.Timer(
+            Threading.TimerCallback(fun _ ->
+                if Interlocked.Exchange(&resourceWakeScheduled, 0) <> 0 && not disposed then
+                    match onReady with
+                    | Some callback -> try callback() with _ -> ()
+                    | None -> ()),
+            null,
+            Threading.Timeout.Infinite,
+            Threading.Timeout.Infinite)
+    let scheduleResourceWake (bypassCoalesce: bool) =
+        if not disposed then
+            if bypassCoalesce then
+                if Interlocked.Exchange(&resourceWakeScheduled, 0) <> 0 then
+                    try resourceWakeTimer.Change(Threading.Timeout.Infinite, Threading.Timeout.Infinite) |> ignore with _ -> ()
+                match onReady with
+                | Some callback -> try callback() with _ -> ()
+                | None -> ()
+            elif Interlocked.CompareExchange(&resourceWakeScheduled, 1, 0) = 0 then
+                try resourceWakeTimer.Change(16, Threading.Timeout.Infinite) |> ignore
+                with _ ->
+                    Interlocked.Exchange(&resourceWakeScheduled, 0) |> ignore
+                    match onReady with
+                    | Some callback -> try callback() with _ -> ()
+                    | None -> ()
+    let syncWebRtcVideoFramesChanged () : bool =
         lock webRtcSyncGate (fun () ->
-            if not disposed then
+            if disposed then false
+            else
+                let mutable changed = false
                 match Platform.VideoDecode.getFramebuffers() with
                 | None ->
                     if not webRtcVideoHandles.IsEmpty then
                         let keys = webRtcVideoHandles.Keys |> Seq.toArray
                         for nodeId in keys do
                             match webRtcVideoHandles.TryRemove nodeId with
-                            | true, (oldHandle, _) -> videoFrames.TryRemove oldHandle |> ignore
+                            | true, (oldHandle, _) ->
+                                videoFrames.TryRemove oldHandle |> ignore
+                                changed <- true
                             | _ -> ()
                 | Some live ->
                     if not webRtcVideoHandles.IsEmpty then
@@ -505,7 +575,9 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
                         for nodeId in keys do
                             if not (live.ContainsKey nodeId) then
                                 match webRtcVideoHandles.TryRemove nodeId with
-                                | true, (oldHandle, _) -> videoFrames.TryRemove oldHandle |> ignore
+                                | true, (oldHandle, _) ->
+                                    videoFrames.TryRemove oldHandle |> ignore
+                                    changed <- true
                                 | _ -> ()
                     for KeyValue(nodeId, fb) in live do
                         if nodeId > 0 then
@@ -520,8 +592,11 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
                                 let handle = allocateImageHandle()
                                 videoFrames.[handle] <- fb
                                 webRtcVideoHandles.[nodeId] <- (handle, fb)
+                                changed <- true
                                 if oldHandle <> 0 then
-                                    videoFrames.TryRemove oldHandle |> ignore)
+                                    videoFrames.TryRemove oldHandle |> ignore
+                changed)
+    let syncWebRtcVideoFrames () = syncWebRtcVideoFramesChanged () |> ignore
     let cancellationToken = defaultArg cancellationToken Threading.CancellationToken.None
     let maxResourceFetches = defaultArg maxResourceFetches Int32.MaxValue
     let maxResourceBytes = defaultArg maxResourceBytes Int64.MaxValue
@@ -533,6 +608,7 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     let liveSessionId =
         if inputs.IsNone then
             ensureImageHooksInstalled ()
+            ensureVideoHooksInstalled ()
             let id = Interlocked.Increment(&nextLiveSessionId)
             liveSessions.[id] <- WeakReference<ILiveSession>(self :> ILiveSession)
             id
@@ -681,12 +757,44 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     member _.HasPendingHostLoads =
         not disposed
         && (not pendingImages.IsEmpty || not webFonts.IsEmpty || not scriptFetches.IsEmpty || not replayScriptFetches.IsEmpty)
+    member _.HasPendingImage(url: string) =
+        not disposed && pendingImages.ContainsKey url
+    member private _.HasUnsettledPendingLoads() =
+        let mutable anyPending = false
+        for kv in webFonts do
+            if not kv.Value.IsCompleted then anyPending <- true
+        if not anyPending then
+            for kv in pendingImages do
+                if not (settledImages.ContainsKey kv.Key) then anyPending <- true
+        anyPending
     member _.PendingImages = pendingImages
+    member internal _.AddPendingImage(url: string) =
+        let mutable ignored = 0uy
+        settledImages.TryRemove(url, &ignored) |> ignore
+        pendingImages.TryAdd(url, 0uy) |> ignore
+    member internal _.RemovePendingImage(url: string) =
+        let mutable ignored = 0uy
+        pendingImages.TryRemove(url, &ignored) |> ignore
+        settledImages.TryRemove(url, &ignored) |> ignore
     member _.NotifyReady() =
         if not disposed then
             match onReady with
             | Some callback -> try callback() with _ -> ()
             | None -> ()
+    member internal this.NotifyWebFontCompleted() =
+        if not disposed then
+            scheduleResourceWake (not (this.HasUnsettledPendingLoads()))
+    member internal this.NotifyImageSettled(url: string) =
+        if not disposed && pendingImages.ContainsKey url then
+            settledImages.TryAdd(url, 0uy) |> ignore
+            scheduleResourceWake (not (this.HasUnsettledPendingLoads()))
+    member internal this.NotifyResourceBurstReady(bypassCoalesce: bool) =
+        if not disposed then
+            scheduleResourceWake (bypassCoalesce || not (this.HasUnsettledPendingLoads()))
+    member internal this.NotifyVideoReady() =
+        if not disposed then
+            Interlocked.Exchange(&webRtcFramesDirty, 1) |> ignore
+            this.NotifyReady()
     member _.Images = images
     member _.ImageUrls = imageUrls
     member _.ScriptFetches = scriptFetches
@@ -804,7 +912,7 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
             if resource.WantsPlay then Platform.VideoDecode.play resource.DecoderSession
     member internal this.UnloadMedia(id: int) =
         this.ResetMedia(this.GetMedia id)
-    member internal this.PollMedia(id: int) =
+    member internal this.PollMedia(id: int, nodeId: int) =
         let resource = this.GetMedia id
         let mutable width = 0
         let mutable height = 0
@@ -888,8 +996,19 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
                         | _ -> ()
                     | None -> ()
                 | None -> ()
-        | None -> ()
-        resource.NetworkState, width, height, currentTime, duration, not resource.WantsPlay, resource.FrameHandle, frameWidth, frameHeight
+            resource.NetworkState, width, height, currentTime, duration, not resource.WantsPlay, resource.FrameHandle, frameWidth, frameHeight
+        | None ->
+            if nodeId > 0 then
+                hasPolledMediaNode <- true
+                Interlocked.Exchange(&webRtcFramesDirty, 0) |> ignore
+                syncWebRtcVideoFrames ()
+                match webRtcVideoHandles.TryGetValue nodeId with
+                | true, (handle, fb) ->
+                    2, fb.W, fb.H, 0.0, Double.PositiveInfinity, false, handle, fb.W, fb.H
+                | _ ->
+                    resource.NetworkState, width, height, currentTime, duration, not resource.WantsPlay, resource.FrameHandle, frameWidth, frameHeight
+            else
+                resource.NetworkState, width, height, currentTime, duration, not resource.WantsPlay, resource.FrameHandle, frameWidth, frameHeight
     member internal this.PlayMedia(id: int) =
         let resource = this.GetMedia id
         resource.WantsPlay <- true
@@ -923,6 +1042,13 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     member _.GetWebRtcVideoFrames() : (int * int * Framebuffer)[] =
         syncWebRtcVideoFrames ()
         [| for KeyValue(nodeId, (handle, fb)) in webRtcVideoHandles -> (nodeId, handle, fb) |]
+    member _.HasDirtyWebRtcFrames =
+        if disposed then false
+        elif Volatile.Read(&webRtcFramesDirty) <> 0 then true
+        elif hasPolledMediaNode && Platform.VideoDecode.hasDecodedFrame () && syncWebRtcVideoFramesChanged () then
+            Interlocked.Exchange(&webRtcFramesDirty, 1) |> ignore
+            true
+        else false
     member _.HasVideoFrame =
         if not disposed && Platform.VideoDecode.hasDecodedFrame () then
             syncWebRtcVideoFrames ()
@@ -947,14 +1073,21 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
                 | _ -> failwithf "VM image handle %d does not belong to this document" handle
     interface ILiveSession with
         member this.NotifyReady() = this.NotifyReady()
-        member this.HasPendingHostLoads = this.HasPendingHostLoads
+        member this.NotifyImageSettled(url) = this.NotifyImageSettled(url)
+        member this.NotifyResourceBurstReady(bypassCoalesce) = this.NotifyResourceBurstReady(bypassCoalesce)
+        member this.NotifyVideoReady() = this.NotifyVideoReady()
+        member this.HasPendingImage(url) = this.HasPendingImage(url)
+        member this.HasPendingAnyHostLoad = this.HasPendingHostLoads
     interface IDisposable with
         member this.Dispose() =
             disposed <- true
+            Interlocked.Exchange(&resourceWakeScheduled, 0) |> ignore
+            try resourceWakeTimer.Dispose() with _ -> ()
             if liveSessionId <> 0L then
                 let mutable ignored = Unchecked.defaultof<WeakReference<ILiveSession>>
                 liveSessions.TryRemove(liveSessionId, &ignored) |> ignore
             pendingImages.Clear()
+            settledImages.Clear()
             let toClose =
                 lock localWorkersGate (fun () ->
                     let entries = localWorkers.Values |> Seq.toArray
@@ -1312,24 +1445,20 @@ let executeQuerySlice (owner: Session) (request: ArraySegment<byte>) : QueryResp
                     let result =
                         try Browser.ImageLoader.tryLoadImageResource url
                         with _ ->
-                            let mutable ignored = 0uy
-                            owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                            owner.RemovePendingImage(url)
                             reraise ()
                     match result with
                     | None ->
-                        owner.PendingImages.TryAdd(url, 0uy) |> ignore
+                        owner.AddPendingImage(url)
                         None
                     | Some (Browser.ImageLoader.LoadedImage framebuffer) ->
-                        let mutable ignored = 0uy
-                        owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                        owner.RemovePendingImage(url)
                         Some (Ok framebuffer)
                     | Some (Browser.ImageLoader.UndecodedImage (contentType, bytes)) ->
-                        let mutable ignored = 0uy
-                        owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                        owner.RemovePendingImage(url)
                         Some (Error (contentType, bytes))
                     | Some (Browser.ImageLoader.FailedImage reason) ->
-                        let mutable ignored = 0uy
-                        owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                        owner.RemovePendingImage(url)
                         failwith reason
             match completion with
             | None -> writer.Byte 12
@@ -1375,24 +1504,20 @@ let executeQuerySlice (owner: Session) (request: ArraySegment<byte>) : QueryResp
                             let result =
                                 try Browser.ImageLoader.tryLoadImageResource url
                                 with _ ->
-                                    let mutable ignored = 0uy
-                                    owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                                    owner.RemovePendingImage(url)
                                     reraise ()
                             match result with
                             | None ->
-                                owner.PendingImages.TryAdd(url, 0uy) |> ignore
+                                owner.AddPendingImage(url)
                                 None
                             | Some (Browser.ImageLoader.LoadedImage framebuffer) ->
-                                let mutable ignored = 0uy
-                                owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                                owner.RemovePendingImage(url)
                                 Some (Ok framebuffer)
                             | Some (Browser.ImageLoader.UndecodedImage (contentType, bytes)) ->
-                                let mutable ignored = 0uy
-                                owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                                owner.RemovePendingImage(url)
                                 Some (Error (contentType, bytes))
                             | Some (Browser.ImageLoader.FailedImage reason) ->
-                                let mutable ignored = 0uy
-                                owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                                owner.RemovePendingImage(url)
                                 failwith reason
                     match completion with
                     | None -> writer.Byte 12
@@ -1478,7 +1603,7 @@ let executeQuerySlice (owner: Session) (request: ArraySegment<byte>) : QueryResp
                                     let task = Threading.Tasks.Task.Run(fun () ->
                                         let bytes, _, _ = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url token
                                         bytes)
-                                    task.ContinueWith(Action<Threading.Tasks.Task<byte[]>>(fun _ -> owner.NotifyReady()),
+                                    task.ContinueWith(Action<Threading.Tasks.Task<byte[]>>(fun _ -> owner.NotifyWebFontCompleted()),
                                                       Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously) |> ignore
                                     task)
                             if not download.IsCompleted then None
@@ -1558,7 +1683,7 @@ let executeQuerySlice (owner: Session) (request: ArraySegment<byte>) : QueryResp
                                     let task = Threading.Tasks.Task.Run(fun () ->
                                         let bytes, _, _ = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url token
                                         bytes)
-                                    task.ContinueWith(Action<Threading.Tasks.Task<byte[]>>(fun _ -> owner.NotifyReady()),
+                                    task.ContinueWith(Action<Threading.Tasks.Task<byte[]>>(fun _ -> owner.NotifyWebFontCompleted()),
                                                       Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously) |> ignore
                                     task)
                             if not download.IsCompleted then None
@@ -1629,8 +1754,10 @@ let executeQuerySlice (owner: Session) (request: ArraySegment<byte>) : QueryResp
                 Wire.writeInt writer errorCode
                 Wire.writeString writer message
         | 24 ->
+            let resourceId = Wire.readInt reader
+            let nodeId = if offset + 4 <= endOffset then Wire.readInt reader else 0
             let network, width, height, time, duration, paused, handle, frameWidth, frameHeight =
-                owner.PollMedia(Wire.readInt reader)
+                owner.PollMedia(resourceId, nodeId)
             writer.Byte 24
             Wire.writeInt writer network
             Wire.writeInt writer width

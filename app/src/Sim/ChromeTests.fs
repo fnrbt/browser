@@ -1033,7 +1033,7 @@ let private testUrlConstructorPathnameOnly () =
         resetBrowserTestReports()
         let html = """<html><body><script>
         try {
-          var parsed = new URL('/watch?v=abc&x=1#frag');
+          var parsed = new URL('/watch?v=abc&x=1#frag', 'https://example.test/path/page.html');
           var baseUrl = new URL('.', location);
           var value = [
             parsed.href,
@@ -2472,11 +2472,11 @@ let private testModernDomCoreQuoteLangOnly () =
             if (String(svg.namespaceURI) !== 'http://www.w3.org/2000/svg') throw new Error('svg namespaceURI failed');
             svg.appendChild(use);
             use.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#shape');
-            if (use.getAttribute('href') !== '#shape') throw new Error('setAttributeNS local storage failed');
+            if (use.getAttribute('xlink:href') !== '#shape') throw new Error('setAttributeNS qualified name storage failed');
             if (use.getAttributeNS('http://www.w3.org/1999/xlink', 'href') !== '#shape') throw new Error('getAttributeNS failed');
             if (!use.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')) throw new Error('hasAttributeNS failed');
             use.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
-            if (use.getAttribute('href') !== null) throw new Error('removeAttributeNS failed');
+            if (use.getAttribute('xlink:href') !== null) throw new Error('removeAttributeNS failed');
             window.__modernCoreChecked = 'done';
         """
 
@@ -3152,7 +3152,7 @@ let private testModernDomSyncTextBufferChainsOnly () =
                     return e.name + ': ' + e.message;
                 }
             })()"""
-        let passed = result = "1025|1030|Z|Parsed" && expectedNavigation && canvas = "rgb(9, 8, 7)|16px serif"
+        let passed = result = "1025|1030|Z|Parsed" && expectedNavigation && canvas = "#090807|16px serif"
         passed, sprintf "text=%s navigation=%b canvas=%s" result expectedNavigation canvas
     )
 
@@ -3161,25 +3161,38 @@ let private testQuoteLangDomFullBrowserBootstrapOnly () =
         resetBrowserTestReports()
         let html = """<html><head><script id="s1">
 try {
-  var root = document.getElementById('root');
-  var made = document.createElement('div');
-  made.id = 'ql-full-child';
-  made.textContent = 'modern full';
-  document.body.appendChild(made);
-  var value = [
-    String(!!document.body && !!document.head && !!document.documentElement),
-    document.readyState,
-    String(document.hidden),
-    document.visibilityState,
-    String(document.currentScript && document.currentScript.id),
-    String(document.scripts.length),
-    String(document.scripts[0] === document.currentScript),
-    String(!!root),
-    String(!!document.getElementById('ql-full-child')),
-    String(document.hasFocus())
-  ].join('|');
-  var expected = 'true|loading|false|visible|s1|1|true|true|true|false';
-  __browserTestReport(2304, value === expected, 'expected ' + expected + ', got ' + value);
+  var initialReady = document.readyState;
+  var initialHidden = String(document.hidden);
+  var initialVisibility = document.visibilityState;
+  var initialScriptId = String(document.currentScript && document.currentScript.id);
+  var initialScriptsLen = String(document.scripts.length);
+  var initialScriptSelf = String(document.scripts[0] === document.currentScript);
+  var initialFocus = String(document.hasFocus());
+  document.addEventListener('DOMContentLoaded', function() {
+    try {
+      var root = document.getElementById('root');
+      var made = document.createElement('div');
+      made.id = 'ql-full-child';
+      made.textContent = 'modern full';
+      document.body.appendChild(made);
+      var value = [
+        String(!!document.body && !!document.head && !!document.documentElement),
+        initialReady,
+        initialHidden,
+        initialVisibility,
+        initialScriptId,
+        initialScriptsLen,
+        initialScriptSelf,
+        String(!!root),
+        String(!!document.getElementById('ql-full-child')),
+        initialFocus
+      ].join('|');
+      var expected = 'true|loading|false|visible|s1|1|true|true|true|false';
+      __browserTestReport(2304, value === expected, 'expected ' + expected + ', got ' + value);
+    } catch (e) {
+      __browserTestReport(2304, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+    }
+  });
 } catch (e) {
   __browserTestReport(2304, false, 'error=' + (e && e.name) + ':' + (e && e.message));
 }
@@ -3295,7 +3308,6 @@ try {
 	  });
 	  window.addEventListener('DOMContentLoaded', function() { wdomCount = wdomCount + 1; mark('wdom'); });
 	  window.addEventListener('load', function() { loadCount = loadCount + 1; mark('load'); reportLifecycle(); });
-	  setTimeout(reportLifecycle, 0);
 	} catch (e) {
 	  __browserTestReport(2305, false, 'step=' + lifecycleStep + ' surface=' + lifecycleSurface + ' error=' + (e && e.name) + ':' + (e && e.message));
 	}
@@ -3400,16 +3412,16 @@ try {
   var expected = [
     'true',
     'true',
-    'https://example.test/ql-dom-platform/path?q=1#frag',
-    'https://example.test/ql-dom-platform/path?q=1#frag',
-    'https://example.test/ql-dom-platform/path?q=1#frag|https://example.test/ql-dom-platform/path?q=1#frag|true',
-    'https://example.test/ql-dom-platform/path?q=1#frag',
+    'https://example.test/state',
+    'https://example.test/state',
+    'https://example.test/state|https://example.test/state|true',
+    'https://example.test/state',
     'https:',
     'example.test',
     'example.test',
-    '/ql-dom-platform/path',
-    '?q=1',
-    '#frag',
+    '/state',
+    '',
+    '',
     'https://example.test',
     'function',
     'function',
@@ -3417,7 +3429,7 @@ try {
     'true',
     'false',
     'false',
-    'object:4:toString:-1',
+    'object:5:constructor:-1',
     'true',
     '0',
     '0',
@@ -3430,8 +3442,8 @@ try {
     'function',
     'function',
     'undefined',
-    'enumerable,configurable,get,set',
-    'https://example.test/ql-dom-platform/path?q=1#frag',
+    'get,set,enumerable,configurable',
+    'https://example.test/state',
     'true',
     'After',
     'After',

@@ -147,6 +147,11 @@ let private runLoop (connection: Connection) (_sessionId: Guid) : int =
                 raise (EndOfStreamException("Parent closed document pipe during ring handshake"))
         let canvasGate = obj()
         let mutable lazyCanvasShm : SharedCanvasShm option = None
+        let dlShmGate = obj()
+        let dlShmEnabled = Environment.GetEnvironmentVariable("BROWSER_DL_SHM") = "1"
+        let mutable lazyDlShm : SharedDisplayListShm.Channel option = None
+        let mutable lazyDlShmFailed = false
+        let mutable dlFrameId = 0L
         use lifetime = new CancellationTokenSource()
         use requests = new BlockingCollection<Message * int64>(1)
         let gate = obj()
@@ -277,6 +282,111 @@ let private runLoop (connection: Connection) (_sessionId: Guid) : int =
                     with _ ->
                         false)
         App.BrowserDomBridge.setCanvasShmEnsurer ensureCanvasShm
+        // Lazy double-buffered memfd SharedDisplayListShm allocation via broker op 13.
+        let ensureDlShm (stride: int) : SharedDisplayListShm.Channel option =
+            lock dlShmGate (fun () ->
+                match lazyDlShm with
+                | Some ch -> Some ch
+                | None when not dlShmEnabled || lazyDlShmFailed || not (OperatingSystem.IsLinux()) -> None
+                | None ->
+                    try
+                        let w, doneWriting = App.EngineNativeProtocol.writer ()
+                        w.Byte App.EngineNativeProtocol.Version
+                        w.Byte 13
+                        W.writeInt w stride
+                        let reply = invoke (doneWriting ())
+                        let fds = App.EngineVmHost.takePendingReceivedFds ()
+                        try
+                            let r = App.EngineNativeProtocol.reader reply
+                            if r.Byte() = App.EngineNativeProtocol.Version && r.Byte() = 0 then
+                                let actualStride = W.readInt r
+                                App.EngineNativeProtocol.finish r
+                                if actualStride > 0 && fds.Length >= 1 then
+                                    for i = 1 to fds.Length - 1 do
+                                        Js.Asm.LinuxIpc.closeFd fds.[i]
+                                    match SharedDisplayListShm.Channel.AttachFd(fds.[0], actualStride) with
+                                    | Some ch ->
+                                        lazyDlShm <- Some ch
+                                        Some ch
+                                    | None ->
+                                        lazyDlShmFailed <- true
+                                        None
+                                else
+                                    closeFds fds
+                                    lazyDlShmFailed <- true
+                                    None
+                            else
+                                closeFds fds
+                                lazyDlShmFailed <- true
+                                None
+                        with _ ->
+                            closeFds fds
+                            lazyDlShmFailed <- true
+                            None
+                    with _ ->
+                        lazyDlShmFailed <- true
+                        None)
+        let hasDsl1Magic (segments: ArraySegment<byte>[]) (totalBytes: int) =
+            if totalBytes < 128 then false
+            else
+                let mutable got = 0
+                let mutable magic = 0u
+                let mutable i = 0
+                while got < 4 && i < segments.Length do
+                    let seg = segments.[i]
+                    let mutable j = 0
+                    while got < 4 && j < seg.Count do
+                        magic <- magic ||| (uint32 seg.Array.[seg.Offset + j] <<< (got * 8))
+                        got <- got + 1
+                        j <- j + 1
+                    i <- i + 1
+                got = 4 && magic = Browser.VmWire.CmdBufMagic
+        let tickCmdBufBytes (current: App.EngineVm.Document) (w: float) (h: float) (s: float) (x: float) (y: float) : byte[] =
+            current.TickCmdBufWithSegments(w, h, s, x, y, fun segments totalBytes ->
+                if not (hasDsl1Magic segments totalBytes) then
+                    let raw = GC.AllocateUninitializedArray<byte>(totalBytes)
+                    let mutable dstPos = 0
+                    for seg in segments do
+                        if seg.Count > 0 then
+                            Buffer.BlockCopy(seg.Array, seg.Offset, raw, dstPos, seg.Count)
+                            dstPos <- dstPos + seg.Count
+                    raw
+                else
+                    let shmResult =
+                        match ensureDlShm SharedDisplayListShm.DefaultSlotStride with
+                        | None -> None
+                        | Some ch when totalBytes > ch.SlotDataCapacity -> None
+                        | Some ch ->
+                            match ch.BeginWrite() with
+                            | ValueNone -> None
+                            | ValueSome struct (slotIdx, dataPtr, _) ->
+                                let mutable dstPos = 0
+                                for seg in segments do
+                                    if seg.Count > 0 then
+                                        ReadOnlySpan<byte>(seg.Array, seg.Offset, seg.Count)
+                                            .CopyTo(Span<byte>((dataPtr + nativeint dstPos).ToPointer(), seg.Count))
+                                        dstPos <- dstPos + seg.Count
+                                let flags = Runtime.InteropServices.Marshal.ReadInt32(dataPtr, 0x20)
+                                let frameId = Interlocked.Increment(&dlFrameId)
+                                let gen = ch.Commit(slotIdx, frameId, 0L, uint32 flags, totalBytes)
+                                let desc = GC.AllocateUninitializedArray<byte>(21)
+                                desc.[0] <- 0x44uy
+                                BinaryPrimitives.WriteInt32LittleEndian(desc.AsSpan(1, 4), slotIdx)
+                                BinaryPrimitives.WriteInt64LittleEndian(desc.AsSpan(5, 8), gen)
+                                BinaryPrimitives.WriteInt32LittleEndian(desc.AsSpan(13, 4), totalBytes)
+                                BinaryPrimitives.WriteInt32LittleEndian(desc.AsSpan(17, 4), flags)
+                                Some desc
+                    match shmResult with
+                    | Some desc -> desc
+                    | None ->
+                        let buf = GC.AllocateUninitializedArray<byte>(1 + totalBytes)
+                        buf.[0] <- 0x45uy
+                        let mutable dstPos = 1
+                        for seg in segments do
+                            if seg.Count > 0 then
+                                Buffer.BlockCopy(seg.Array, seg.Offset, buf, dstPos, seg.Count)
+                                dstPos <- dstPos + seg.Count
+                        buf)
         use _releaseShm =
             { new IDisposable with
                 member _.Dispose() =
@@ -286,6 +396,9 @@ let private runLoop (connection: Connection) (_sessionId: Guid) : int =
                     lock canvasGate (fun () ->
                         lazyCanvasShm |> Option.iter (fun shm -> (shm :> IDisposable).Dispose())
                         lazyCanvasShm <- None)
+                    lock dlShmGate (fun () ->
+                        lazyDlShm |> Option.iter (fun ch -> (ch :> IDisposable).Dispose())
+                        lazyDlShm <- None)
                     shmChannel |> Option.iter (fun ch -> try ch.Close() with _ -> ()) }
         let sendWakeFlag (flag: bool) =
             if not lifetime.IsCancellationRequested && Volatile.Read(&running) <> 0 then
@@ -393,7 +506,9 @@ let private runLoop (connection: Connection) (_sessionId: Guid) : int =
                                 document <- Some opened
                                 EmptyResult
                             | Error why -> failwithf "Document reset failed: %s" why
-                    | Frame (w, h, s, x, y) -> BytesResult ((requireDocument()).TickBytes(w, h, s, x, y))
+                    | Frame (w, h, s, x, y) ->
+                        let current = requireDocument()
+                        BytesResult (if dlShmEnabled then tickCmdBufBytes current w h s x y else current.TickBytes(w, h, s, x, y))
                     | Input input ->
                         let r = (requireDocument()).Input input
                         WriterResult (64, fun w -> W.writeInputResult w r)
@@ -425,7 +540,7 @@ let private runLoop (connection: Connection) (_sessionId: Guid) : int =
                         let response = current.Input input
                         let frame =
                             if (response.LayoutDirty || response.PaintDirty) && response.Navigate.IsNone then
-                                Some (current.TickBytes(w, h, s, x, y))
+                                Some (if dlShmEnabled then tickCmdBufBytes current w h s x y else current.TickBytes(w, h, s, x, y))
                             else None
                         let est = 64 + (match frame with Some b -> b.Length + 8 | None -> 0)
                         WriterResult (est, fun writer ->
@@ -437,7 +552,7 @@ let private runLoop (connection: Connection) (_sessionId: Guid) : int =
                     | PumpFrame (w, h, s, x, y) ->
                         let current = requireDocument()
                         current.Pump()
-                        BytesResult (current.TickBytes(w, h, s, x, y))
+                        BytesResult (if dlShmEnabled then tickCmdBufBytes current w h s x y else current.TickBytes(w, h, s, x, y))
                     | Javascript script -> (requireDocument()).NavigateJavascript script; EmptyResult
                     | Evaluate source ->
                         let text = (requireDocument()).EvaluateString source

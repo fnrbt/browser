@@ -44,6 +44,7 @@ type Context = {
     MediaPause: DomNode -> unit
     MediaMseAttach: DomNode -> int -> unit
     MediaLoop: DomNode -> bool -> unit
+    MediaBindSrcObject: DomNode -> bool -> unit
     ReadCanvasPixels: DomNode -> int -> int -> int -> int -> int -> int -> byte[]
     CanvasToDataUrl: DomNode -> int -> int -> string -> string
     /// An IndexedDB storage request (IdbWire): writes the operation after the tag, reads the reply.
@@ -1077,6 +1078,7 @@ let createOperations (ctx: Context) : JsValue =
     add "mediaMseAttach" 2 (fun args -> ctx.MediaMseAttach (element ctx args 0) (JsInterop.toInt (arg args 1)); doneValue ())
     add "mediaLoop" 2 (fun args -> ctx.MediaLoop (element ctx args 0) (JsInterop.toBoolean (arg args 1)); doneValue ())
     add "mediaNodeId" 1 (fun args -> JsInterop.ofNumber (float (element ctx args 0).id))
+    add "mediaBindSrcObject" 2 (fun args -> ctx.MediaBindSrcObject (element ctx args 0) (JsInterop.toBoolean (arg args 1)); doneValue ())
     table
 
 /// Install hooks after the runtime surface has supplied initializeNode and record. Attribute

@@ -1735,6 +1735,10 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let mediaElementNodeId (thisArg: JsHeap.Value) =
         vmCall1 (JsHeap.nameLiteral "mediaNodeId") thisArg
 
+    let mediaElementBindSrcObject (thisArg: JsHeap.Value) (active: JsHeap.Value) =
+        vmCall2 (JsHeap.nameLiteral "mediaBindSrcObject") thisArg (JsHeap.bool (truthyValue active)) |> ignore
+        JsHeap.undefined()
+
     let mediaNotSupported () =
         notSupportedErrorValue (JsHeap.stringLiteral "The element has no supported sources.")
 
@@ -1805,6 +1809,14 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                 rejectedPromise (mediaNotSupported())
             else
                 startPendingMediaPlay thisArg
+        elif isObjectLike (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "srcObject")) then
+            if usable (JsHeap.get thisArg (JsHeap.nameLiteral "error")) then
+                rejectedPromise (mediaNotSupported())
+            else
+                vmCall2 (JsHeap.nameLiteral "mediaBindSrcObject") thisArg (JsHeap.bool true) |> ignore
+                JsHeap.set thisArg (JsHeap.nameLiteral "paused") (JsHeap.bool false) |> ignore
+                JsHeap.set thisArg (JsHeap.nameLiteral "ended") (JsHeap.bool false) |> ignore
+                resolvedPromise (JsHeap.undefined())
         else
             let selection = vmCall1 (JsHeap.nameLiteral "mediaSelectSource") thisArg
             if not (isObjectLike selection) then rejectedPromise (mediaNotSupported())
@@ -2567,6 +2579,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         true true
     |> JsObjectDef.defineData (JsHeap.nameLiteral "srcObject") (JsHeap.null_())
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "__browserNodeId") (JsHeap.nameLiteral "HTMLMediaElement.__browserNodeId") mediaElementNodeId
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "__browserBindSrcObject") (JsHeap.nameLiteral "HTMLMediaElement.__browserBindSrcObject") mediaElementBindSrcObject
     |> JsObjectDef.value
     |> ignore
 

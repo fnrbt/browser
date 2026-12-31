@@ -7,6 +7,14 @@ open System.Threading.Tasks
 
 /// The owner is driven only by the browser's driver thread. Background callbacks
 /// merely post completions; in particular they never touch tabs or rendering.
+type private WheelState =
+    { Px: float
+      Py: float
+      mutable Dx: float
+      mutable Dy: float
+      mutable SentDx: float
+      mutable SentDy: float }
+
 type private Operation =
     { Run: App.EngineDocumentSession.Session -> Task<obj>
       Complete: obj -> unit
@@ -15,6 +23,7 @@ type private Operation =
       JoinedFail: exn -> unit
       CoalesceKey: string option
       Motion: bool
+      Wheel: WheelState option
       Supersede: unit -> unit
       Joiners: ResizeArray<(obj -> unit) * (exn -> unit)> }
 
@@ -204,6 +213,7 @@ type Coordinator(start: unit -> Task<App.EngineDocumentSession.Session>, wake: u
                       JoinedFail = joinedFail
                       CoalesceKey = coalesceKey
                       Motion = superseded.IsSome
+                      Wheel = None
                       Supersede = fun () -> superseded |> Option.iter (fun value -> result.TrySetResult value |> ignore)
                       Joiners = joiners }
                 if op.Motion && operations.Count > 0 && operations.Last.Value.Motion then
@@ -242,6 +252,74 @@ type Coordinator(start: unit -> Task<App.EngineDocumentSession.Session>, wake: u
     /// superseded waiter is completed without running its UI side effects.
     member this.EnqueueMotion<'T>(run: App.EngineDocumentSession.Session -> Task<'T>, complete: 'T -> unit, superseded: 'T) =
         this.EnqueueCore(run, complete, Some superseded, None, false, None)
+
+    /// Coalesce adjacent queued wheel events at the same `(px, py)` by summing `(dx, dy)`.
+    /// Both `run` and `complete` receive the effective summed deltas once dispatched.
+    member _.EnqueueWheel<'T>(px: float, py: float, dx: float, dy: float,
+                              run: float -> float -> App.EngineDocumentSession.Session -> Task<'T>,
+                              complete: float -> float -> 'T -> unit) : Task<'T> =
+        let result = TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let joiners = ResizeArray<(obj -> unit) * (exn -> unit)>()
+        let joinedComplete (value: obj) =
+            result.TrySetResult (unbox<'T> value) |> ignore
+        let joinedFail (ex: exn) = result.TrySetException ex |> ignore
+        match ownership with
+        | Failed ex ->
+            joinedFail ex
+            result.Task
+        | Closing ->
+            joinedFail (ObjectDisposedException("Document coordinator"))
+            result.Task
+        | _ ->
+            match (if operations.Count > 0 then operations.Last.Value.Wheel else None) with
+            | Some w when w.Px = px && w.Py = py ->
+                w.Dx <- w.Dx + dx
+                w.Dy <- w.Dy + dy
+                operations.Last.Value.Joiners.Add(joinedComplete, joinedFail)
+                result.Task
+            | _ ->
+                let w = { Px = px; Py = py; Dx = dx; Dy = dy; SentDx = dx; SentDy = dy }
+                let enqueued = App.EngineAttribution.now ()
+                let ran = ref 0L
+                let op =
+                    { Run = fun session -> task {
+                          let idle = idleSince
+                          let ready = max enqueued idle
+                          if idle > enqueued then App.EngineAttribution.parent.Interval("detail.coord.queued-behind", enqueued, idle)
+                          App.EngineAttribution.parent.Interval("coord.dispatch", ready, App.EngineAttribution.now ())
+                          w.SentDx <- w.Dx
+                          w.SentDy <- w.Dy
+                          let! value = run w.SentDx w.SentDy session
+                          ran.Value <- App.EngineAttribution.now ()
+                          return box value
+                      }
+                      Complete = fun value ->
+                          let started = App.EngineAttribution.now ()
+                          if ran.Value <> 0L then App.EngineAttribution.parent.Interval("coord.completion-wait", ran.Value, started)
+                          let typed = unbox<'T> value
+                          try
+                              complete w.SentDx w.SentDy typed
+                              for onJoin, _ in joiners do onJoin value
+                          finally App.EngineAttribution.parent.Interval("ui.complete", started, App.EngineAttribution.now ())
+                          result.TrySetResult typed |> ignore
+                      Fail = fun ex ->
+                          joinedFail ex
+                          for _, onFail in joiners do onFail ex
+                      JoinedComplete = joinedComplete
+                      JoinedFail = joinedFail
+                      CoalesceKey = None
+                      Motion = false
+                      Wheel = Some w
+                      Supersede = ignore
+                      Joiners = joiners }
+                if operations.Count >= 512 then
+                    let ex = InvalidOperationException("Document operation queue is full")
+                    op.Fail ex
+                    fail ex
+                else
+                    operations.AddLast op |> ignore
+                    dispatch()
+                result.Task
 
     /// Used by a queued operation to publish an intermediate frame without
     /// releasing its place in the document operation order.

@@ -226,6 +226,16 @@ module private DocumentRuntime =
     let mutable private paintEpoch = 0L
     let bumpPaintEpoch () = paintEpoch <- paintEpoch + 1L
 
+    let mutable private cmdBufBuilder : Browser.VmWire.CmdBufBuilder option = None
+
+    let getCmdBufBuilder () =
+        match cmdBufBuilder with
+        | Some b -> b
+        | None ->
+            let b = Browser.VmWire.createCmdBufBuilder ()
+            cmdBufBuilder <- Some b
+            b
+
     let mutable private lastFramePaint :
         (IncrementalLayout.MLayoutBox * Browser.Selection.SelectionRange option * Map<int, float * float> *
          (int * Browser.Style.Style option) list * float * float * float * int64 * int *
@@ -1442,6 +1452,11 @@ module private DocumentRuntime =
     /// media-query, web-font answers) while preserving `systemFaceCache` across warm resets.
     let resetDocumentCaches () =
         resetPaintCache ()
+        match cmdBufBuilder with
+        | Some b ->
+            Browser.VmWire.resetCmdBufBuilder b
+            cmdBufBuilder <- None
+        | None -> ()
         lastExtentRoot <- None
         lastExtentSize <- (0.0, 0.0)
         resolvedKeyframeCache.Clear()
@@ -1785,6 +1800,104 @@ module private DocumentJs =
 
     let mutable private extendedMedia = false
     let mutable private controls: MediaControls list = []
+    let private liveRanges = ResizeArray<Browser.DomBindings.Types.RangeState>()
+    let mutable private currentNormalizeDoc : VmDocument.Document option = None
+    let mutable private currentNormalizeCtx : VmDom.Context option = None
+    let mutable private domPatched = false
+
+    let private trackRangeValue (value: JsValue) =
+        match JsInterop.tryShared<Browser.DomBindings.Types.RangeState> value with
+        | Some r -> liveRanges.Add r
+        | None -> ()
+        value
+
+    let private childIndexOf (node: MutableDom.DomNode) =
+        let mutable i = 0L
+        let mutable sib = node.previousSibling
+        while sib.IsSome do
+            i <- i + 1L
+            sib <- sib.Value.previousSibling
+        i
+
+    let private adjustRangesForRemovedChild (parent: MutableDom.DomNode) (node: MutableDom.DomNode) (index: int64) =
+        let nid = node.id
+        let pid = parent.id
+        for i in 0 .. liveRanges.Count - 1 do
+            let r = liveRanges.[i]
+            if r.StartNode.id = nid then
+                r.StartNode <- parent
+                r.StartOffset <- index
+            elif r.StartNode.id = pid && r.StartOffset > index then
+                r.StartOffset <- r.StartOffset - 1L
+            if r.EndNode.id = nid then
+                r.EndNode <- parent
+                r.EndOffset <- index
+            elif r.EndNode.id = pid && r.EndOffset > index then
+                r.EndOffset <- r.EndOffset - 1L
+
+    let private adjustRangesForMergedText
+        (parent: MutableDom.DomNode)
+        (target: MutableDom.DomNode)
+        (currentNode: MutableDom.DomNode)
+        (currentIdx: int64)
+        (length: int64) =
+        let cid = currentNode.id
+        let pid = parent.id
+        for i in 0 .. liveRanges.Count - 1 do
+            let r = liveRanges.[i]
+            if r.StartNode.id = cid then
+                r.StartNode <- target
+                r.StartOffset <- r.StartOffset + length
+            elif r.StartNode.id = pid && r.StartOffset = currentIdx then
+                r.StartNode <- target
+                r.StartOffset <- length
+            if r.EndNode.id = cid then
+                r.EndNode <- target
+                r.EndOffset <- r.EndOffset + length
+            elif r.EndNode.id = pid && r.EndOffset = currentIdx then
+                r.EndNode <- target
+                r.EndOffset <- length
+
+    let rec private normalizeNodeWithRanges (ctx: VmDom.Context) (self: MutableDom.DomNode) =
+        let mutable child = self.firstChild
+        while child.IsSome do
+            let node = child.Value
+            let next = node.nextSibling
+            match node.kind with
+            | MutableDom.TextNode data ->
+                let mutable length = int64 data.Length
+                if length = 0L then
+                    let idx = childIndexOf node
+                    MutableDom.removeChild self node
+                    if liveRanges.Count > 0 then adjustRangesForRemovedChild self node idx
+                    child <- next
+                else
+                    let mutable text = data
+                    let mutable following = next
+                    let merged = ResizeArray<MutableDom.DomNode>()
+                    let mutable curIdx = childIndexOf node + 1L
+                    while following.IsSome && MutableDom.nodeKind following.Value = 3 do
+                        let n = following.Value
+                        let more = match n.kind with MutableDom.TextNode m -> m | _ -> ""
+                        text <- text + more
+                        if liveRanges.Count > 0 then
+                            adjustRangesForMergedText self node n curIdx length
+                        length <- length + int64 more.Length
+                        merged.Add n
+                        curIdx <- curIdx + 1L
+                        following <- n.nextSibling
+                    if merged.Count > 0 then
+                        if text <> data then MutableDom.setCharacterData node text
+                        for i in 0 .. merged.Count - 1 do
+                            let n = merged.[i]
+                            let idx = childIndexOf n
+                            MutableDom.removeChild self n
+                            if liveRanges.Count > 0 then adjustRangesForRemovedChild self n idx
+                    child <- following
+            | _ ->
+                normalizeNodeWithRanges ctx node
+                child <- next
+        VmDom.notifyScriptMutation ctx self
 
     let private forgetControls id =
         controls <- controls |> List.filter (fun state -> state.Node.id <> id)
@@ -1909,6 +2022,14 @@ module private DocumentJs =
           MediaLoop = fun node loop ->
               if node.mediaResource <> 0 then
                   mediaQuery node.mediaResource 25 (fun w -> VmWire.writeBool w loop)
+          MediaBindSrcObject = fun node active ->
+              if active then
+                  mediaResource node |> ignore
+                  if not (containsNode node.id doc.PendingMedia) then
+                      doc.PendingMedia <- node :: doc.PendingMedia
+              else
+                  clearVideo doc node
+                  doc.PendingMedia <- doc.PendingMedia |> List.filter (fun pending -> pending.id <> node.id)
           IdbQuery = fun write read -> DocumentRuntime.query (fun w -> w.Byte IdbWire.QueryTag; write w) read }
 
     let initialize doc features =
@@ -1988,6 +2109,62 @@ module private DocumentJs =
             (fun () -> VmDocument.documentBaseUrl doc) (fun write read -> DocumentRuntime.query write read)
         Browser.DomBindings.FontLoading.install world.Realm doc
         Browser.DomBindings.Install.installSelection world.Realm doc
+        liveRanges.Clear()
+        currentNormalizeDoc <- Some doc
+        currentNormalizeCtx <- Some ctx
+        if not domPatched then
+            domPatched <- true
+            if JsInterop.isCallable (JsInterop.get world.Realm.Global "Document") then
+                let docProto = JsInterop.get (JsInterop.get world.Realm.Global "Document") "prototype"
+                Browser.DomBindings.Binding.attribute world.Realm docProto "compatMode"
+                    (fun this ->
+                        let target = Browser.DomBindings.Binding.receiver "Document" Browser.DomImpl.Document.is this
+                        let quirks =
+                            match currentNormalizeDoc with
+                            | Some d when obj.ReferenceEquals(target, d.DocumentNode) -> d.QuirksMode
+                            | _ -> 0
+                        JsInterop.ofString (if quirks = 1 then "BackCompat" else "CSS1Compat"))
+                    None
+                Browser.DomBindings.Binding.operation0 world.Realm docProto "createRange" 0 (fun this argc ->
+                    argc |> ignore
+                    let target = Browser.DomBindings.Binding.receiver "Document" Browser.DomImpl.Document.is this
+                    trackRangeValue (Browser.DomImpl.Document.createRange target))
+            if JsInterop.isCallable (JsInterop.get world.Realm.Global "Node") then
+                let nodeProto = JsInterop.get (JsInterop.get world.Realm.Global "Node") "prototype"
+                Browser.DomBindings.Binding.operation0 world.Realm nodeProto "normalize" 0 (fun this argc ->
+                    argc |> ignore
+                    let target = Browser.DomBindings.Binding.receiver "Node" Browser.DomBindings.Binding.anyNode this
+                    match currentNormalizeCtx with
+                    | Some rctx ->
+                        Browser.DomBindings.Reactions.scope (fun () -> normalizeNodeWithRanges rctx target)
+                    | None -> ()
+                    JsInterop.undefined ())
+            if JsInterop.isCallable (JsInterop.get world.Realm.Global "Range") then
+                let origRangeCtor = JsInterop.get world.Realm.Global "Range"
+                let rangeProto = JsInterop.get origRangeCtor "prototype"
+                Browser.DomBindings.Binding.operation0 world.Realm rangeProto "cloneRange" 0 (fun this argc ->
+                    argc |> ignore
+                    let range = Browser.DomBindings.Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this
+                    trackRangeValue (Browser.DomImpl.Range.cloneRange range))
+                let origRangeSuper =
+                    let objectCtor = JsInterop.get world.Realm.Global "Object"
+                    let getProto = JsInterop.get objectCtor "getPrototypeOf"
+                    let args = JsInterop.newArray 1
+                    JsInterop.setIndex args 0 origRangeCtor
+                    JsInterop.invoke getProto objectCtor args
+                let newRangeCtor =
+                    JsInterop.exportConstructor "Range" 0 (fun this _ ->
+                        match currentNormalizeCtx with
+                        | Some rctx ->
+                            let created = Browser.DomBindings.Binding.constructed world.Realm this (JsInterop.ofShared (Browser.DomImpl.Range.construct rctx ()))
+                            trackRangeValue created
+                        | None -> Browser.DomBindings.Binding.typeError<JsValue> "Illegal constructor")
+                Browser.DomBindings.Binding.setPrototype world.Realm newRangeCtor origRangeSuper
+                Browser.DomBindings.Binding.defineValue world.Realm newRangeCtor "prototype" rangeProto false false false
+                Browser.DomBindings.Binding.defineValue world.Realm rangeProto "constructor" newRangeCtor true false true
+                for constName in [ "START_TO_START"; "START_TO_END"; "END_TO_END"; "END_TO_START" ] do
+                    Browser.DomBindings.Binding.defineValue world.Realm newRangeCtor constName (JsInterop.get origRangeCtor constName) false true false
+                Browser.DomBindings.Binding.defineValue world.Realm world.Realm.Global "Range" newRangeCtor true false true
         if JsInterop.isCallable (JsInterop.get world.Realm.Global "ShadowRoot") then
             let shadowRoot (this: JsValue) =
                 match JsInterop.tryShared<MutableDom.DomNode> this with
@@ -2215,7 +2392,7 @@ module private DocumentJs =
     let private updateMediaProgress (doc: VmDocument.Document) (node: MutableDom.DomNode) =
         let networkState, width, height, currentTime, duration, paused, frameHandle, frameWidth, frameHeight =
             DocumentRuntime.query
-                (fun w -> w.Byte 24; VmWire.writeInt w node.mediaResource)
+                (fun w -> w.Byte 24; VmWire.writeInt w node.mediaResource; VmWire.writeInt w node.id)
                 (fun r ->
                     match r.Byte () with
                     | 24 ->
@@ -2571,6 +2748,9 @@ module private DocumentJs =
             extendedMedia <- false
             inInput <- false
             inputLinks <- []
+            liveRanges.Clear()
+            currentNormalizeDoc <- None
+            currentNormalizeCtx <- None
             DocumentRuntime.resetDocumentCaches ()
             Browser.DomBindings.Install.detachWebAnimations ()
             Browser.DomBindings.FontLoading.detach ()
@@ -2589,6 +2769,9 @@ module private DocumentJs =
                 extendedMedia <- false
                 inInput <- false
                 inputLinks <- []
+                liveRanges.Clear()
+                currentNormalizeDoc <- None
+                currentNormalizeCtx <- None
                 DocumentRuntime.resetDocumentCaches ()
                 Browser.DomBindings.Install.detachWebAnimations ()
                 Browser.DomBindings.FontLoading.detach ()
@@ -2606,7 +2789,7 @@ let documentMain (iterations: int) : int64 =
         let mutable builder = Native.hostBuilderBegin ()
         if builder <= 0 then failwith "VM output buffer unavailable"
         let initialOutput, initialFlush =
-            try DocumentRuntime.writer builder (if operation <= 2 then 65536 else 256)
+            try DocumentRuntime.writer builder (if operation <= 2 || operation = 16 then 65536 else 256)
             with _ ->
                 Native.hostBuilderAbort builder |> ignore
                 reraise ()
@@ -2642,6 +2825,59 @@ let documentMain (iterations: int) : int64 =
             | Error e ->
                 out.Byte 2
                 Browser.VmWire.writeString out e
+        let runDocumentTick (inp: Browser.VmWire.Reader) =
+            let width = Browser.VmWire.readFloat inp
+            let height = Browser.VmWire.readFloat inp
+            let scale = Browser.VmWire.readFloat inp
+            let scrollX = Browser.VmWire.readFloat inp
+            let scrollY = Browser.VmWire.readFloat inp
+            match Native.loadDocumentState<Browser.VmDocument.Document> () with
+            | None -> failwith "No VM document"
+            | Some doc ->
+                doc.CachedCookie <- None
+                let resized =
+                    width / scale <> doc.ViewWidth / doc.LastScale
+                    || height / scale <> doc.ViewHeight / doc.LastScale
+                let scrolled = scrollX <> doc.ScrollX || scrollY <> doc.ScrollY
+                if width <> doc.ViewWidth || height <> doc.ViewHeight || scale <> doc.LastScale then
+                    // Image selection and script-visible geometry must both see the new viewport.
+                    VmDocument.invalidateResourceLayout doc
+                    VmDocument.refreshResources doc
+                    for KeyValue(_, node) in doc.Nodes do
+                        match node.kind with
+                        | MutableDom.ElementNode ("img", _, _, _) ->
+                            VmDocument.rememberImage doc node
+                        | _ -> ()
+                doc.ViewWidth <- width
+                doc.ViewHeight <- height
+                doc.LastScale <- scale
+                doc.ScrollX <- scrollX
+                doc.ScrollY <- scrollY
+                DocumentJs.viewportEvents doc resized scrolled
+                DocumentRuntime.install doc.Resources doc.Fonts
+                let requests = DocumentJs.prepareImageRequests doc
+                DocumentJs.settleImageRequests doc requests false
+                let w, h, color, ops, opsUnchanged, finiteAnimRemainingMs = DocumentRuntime.frame doc
+                DocumentJs.sampleIntersections doc
+                let ready =
+                    doc.ReadyState = "complete" && doc.PendingImages.IsEmpty && doc.ResourceEvents.Count = 0
+                    && not doc.PendingFonts && not (ResourceStore.hasPending doc.Resources)
+                    && not (Fonts.hasPending doc.Fonts)
+                DocumentRuntime.noteReadiness doc ready
+                DocumentRuntime.mark 9
+                let rootScrollbarWidth, rootColors =
+                    match doc.Layout with
+                    | Some root ->
+                        let html, _ = DocumentRuntime.canvasBox root
+                        let sw =
+                            if doc.OverlayScrollbars then 0.0
+                            else
+                                match html.style.OverflowY with
+                                | Some Style.Hidden | Some Style.Clip -> 0.0
+                                | _ -> html.style.ScrollbarWidth
+                        sw, html.style.ScrollbarColor
+                    | None -> 0.0, None
+                doc, w, h, color, ops, opsUnchanged, finiteAnimRemainingMs, ready, rootScrollbarWidth, rootColors
         try
             match operation with
             | 1 ->
@@ -2665,76 +2901,61 @@ let documentMain (iterations: int) : int64 =
                 let scale = Browser.VmWire.readFloat input
                 openDocument output url html width height scale
             | 2 ->
-                let width = Browser.VmWire.readFloat input
-                let height = Browser.VmWire.readFloat input
-                let scale = Browser.VmWire.readFloat input
-                let scrollX = Browser.VmWire.readFloat input
-                let scrollY = Browser.VmWire.readFloat input
-                match Native.loadDocumentState<Browser.VmDocument.Document> () with
-                | None -> failwith "No VM document"
-                | Some doc ->
-                    doc.CachedCookie <- None
-                    let resized =
-                        width / scale <> doc.ViewWidth / doc.LastScale
-                        || height / scale <> doc.ViewHeight / doc.LastScale
-                    let scrolled = scrollX <> doc.ScrollX || scrollY <> doc.ScrollY
-                    if width <> doc.ViewWidth || height <> doc.ViewHeight || scale <> doc.LastScale then
-                        // Image selection and script-visible geometry must both see the new viewport.
-                        VmDocument.invalidateResourceLayout doc
-                        VmDocument.refreshResources doc
-                        for KeyValue(_, node) in doc.Nodes do
-                            match node.kind with
-                            | MutableDom.ElementNode ("img", _, _, _) ->
-                                VmDocument.rememberImage doc node
-                            | _ -> ()
-                    doc.ViewWidth <- width
-                    doc.ViewHeight <- height
-                    doc.LastScale <- scale
-                    doc.ScrollX <- scrollX
-                    doc.ScrollY <- scrollY
-                    DocumentJs.viewportEvents doc resized scrolled
-                    DocumentRuntime.install doc.Resources doc.Fonts
-                    let requests = DocumentJs.prepareImageRequests doc
-                    DocumentJs.settleImageRequests doc requests false
-                    let w, h, color, ops, opsUnchanged, finiteAnimRemainingMs = DocumentRuntime.frame doc
-                    DocumentJs.sampleIntersections doc
-                    let ready =
-                        doc.ReadyState = "complete" && doc.PendingImages.IsEmpty && doc.ResourceEvents.Count = 0
-                        && not doc.PendingFonts && not (ResourceStore.hasPending doc.Resources)
-                        && not (Fonts.hasPending doc.Fonts)
-                    DocumentRuntime.noteReadiness doc ready
-                    DocumentRuntime.mark 9
-                    output.Byte 0
-                    Browser.VmWire.writeFloat output w
-                    Browser.VmWire.writeFloat output h
-                    Browser.VmWire.writeString output doc.Title
-                    output.Byte (int color.R); output.Byte (int color.G); output.Byte (int color.B); output.Byte (int color.A)
-                    let rootScrollbarWidth, rootColors =
-                        match doc.Layout with
-                        | Some root ->
-                            let html, _ = DocumentRuntime.canvasBox root
-                            let width =
-                                if doc.OverlayScrollbars then 0.0
-                                else
-                                    match html.style.OverflowY with
-                                    | Some Style.Hidden | Some Style.Clip -> 0.0
-                                    | _ -> html.style.ScrollbarWidth
-                            width, html.style.ScrollbarColor
-                        | None -> 0.0, None
-                    Browser.VmWire.writeFloat output rootScrollbarWidth
-                    Browser.VmWire.writeBool output rootColors.IsSome
+                let doc, w, h, color, ops, opsUnchanged, finiteAnimRemainingMs, ready, rootScrollbarWidth, rootColors =
+                    runDocumentTick input
+                output.Byte 0
+                Browser.VmWire.writeFloat output w
+                Browser.VmWire.writeFloat output h
+                Browser.VmWire.writeString output doc.Title
+                output.Byte (int color.R); output.Byte (int color.G); output.Byte (int color.B); output.Byte (int color.A)
+                Browser.VmWire.writeFloat output rootScrollbarWidth
+                Browser.VmWire.writeBool output rootColors.IsSome
+                match rootColors with
+                | Some (thumb, track) ->
+                    output.Byte (int thumb.R); output.Byte (int thumb.G); output.Byte (int thumb.B); output.Byte (int thumb.A)
+                    output.Byte (int track.R); output.Byte (int track.G); output.Byte (int track.B); output.Byte (int track.A)
+                | None -> ()
+                Browser.VmWire.writeBool output ready
+                Browser.VmWire.writeInt output finiteAnimRemainingMs
+                Browser.VmWire.writeBool output opsUnchanged
+                if not opsUnchanged then
+                    Browser.VmWire.writeDrawOps output (fun pixels -> unbox<int> pixels) ops
+                flushOutput ()
+                DocumentRuntime.mark 4
+            | 16 ->
+                let doc, w, h, color, ops, opsUnchanged, finiteAnimRemainingMs, ready, rootScrollbarWidth, rootColors =
+                    runDocumentTick input
+                let b = DocumentRuntime.getCmdBufBuilder ()
+                Browser.VmWire.resetCmdBufBuilder b
+                if not opsUnchanged then
+                    Browser.VmWire.writeDrawOpsToCmdBuf b (fun pixels -> unbox<int> pixels) ops
+                let zeroColor : Browser.DrawOp.Color = { R = 0uy; G = 0uy; B = 0uy; A = 0uy }
+                let thumb, track, colorFlag =
                     match rootColors with
-                    | Some (thumb, track) ->
-                        output.Byte (int thumb.R); output.Byte (int thumb.G); output.Byte (int thumb.B); output.Byte (int thumb.A)
-                        output.Byte (int track.R); output.Byte (int track.G); output.Byte (int track.B); output.Byte (int track.A)
-                    | None -> ()
-                    Browser.VmWire.writeBool output ready
-                    Browser.VmWire.writeInt output finiteAnimRemainingMs
-                    Browser.VmWire.writeBool output opsUnchanged
-                    if not opsUnchanged then
-                        Browser.VmWire.writeDrawOps output (fun pixels -> unbox<int> pixels) ops
-                    flushOutput ()
-                    DocumentRuntime.mark 4
+                    | Some (t, tr) -> t, tr, Browser.VmWire.CmdBufFlagHasScrollbarColor
+                    | None -> zeroColor, zeroColor, 0
+                let flags =
+                    (if ready then Browser.VmWire.CmdBufFlagReady else 0)
+                    ||| colorFlag
+                    ||| (if opsUnchanged then Browser.VmWire.CmdBufFlagOpsUnchanged else 0)
+                let meta : Browser.VmWire.CmdBufSlotMeta =
+                    { SlotGen = 0L
+                      FrameId = 0L
+                      BaseFrameId = 0L
+                      Flags = flags
+                      RootOpCount = b.RootOpCount
+                      ContentWidth = w
+                      ContentHeight = h
+                      ScrollbarWidth = rootScrollbarWidth
+                      Background = color
+                      ScrollbarThumb = thumb
+                      ScrollbarTrack = track
+                      FiniteAnimRemainingMs = finiteAnimRemainingMs
+                      Title = doc.Title
+                      DirtyRect = None }
+                Browser.VmWire.writeCmdBufSlotToWriter output b meta
+                flushOutput ()
+                DocumentRuntime.mark 4
             | 3 ->
                 try
                     match Native.loadDocumentState<Browser.VmDocument.Document> () with

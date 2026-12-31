@@ -247,29 +247,32 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
 
         and writeHeader (self: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) (append: bool) =
             let map = JsHeap.hiddenGet self JsHeap.HiddenSlot.headersMap
-            let key = lowerName name
-            let raw = JsHeap.toString value
-            // Fetch trims HTTP whitespace, not all JS whitespace (not FF or NBSP).
-            let space c = c = 32L || c = 9L || c = 13L || c = 10L
-            let mutable start = 0L
-            let length = JsHeap.stringLength raw
-            let mutable finish = length
-            while start < finish && space (JsHeap.stringCharCodeAt raw start) do
-                start <- start + 1L
-            while finish > start && space (JsHeap.stringCharCodeAt raw (finish - 1L)) do
-                finish <- finish - 1L
-            let mutable i = start
-            while i < finish do
-                let c = JsHeap.stringCharCodeAt raw i
-                if c = 0L || c = 10L || c = 13L || c > 255L then
-                    JsHeap.throwValue (makeTypeError (JsHeap.stringLiteral "Invalid header value")) |> ignore
-                i <- i + 1L
-            let text = if finish - start = length then raw else JsHeap.stringSlice raw start (finish - start)
-            let previous = if append then JsHeap.getOwnValueByKey map key else JsHeap.undefined()
-            let combined =
-                if usable previous then JsHeap.concat (JsHeap.concat previous (JsHeap.stringLiteral ", ")) text
-                else text
-            JsHeap.setByValue map key combined |> ignore
+            if isObjectLike map && JsHeap.strictEquals (JsHeap.hiddenGet map JsHeap.HiddenSlot.headersMap) (JsHeap.stringLiteral "immutable") = JsHeap.bool true then
+                JsHeap.throwValue (makeTypeError (JsHeap.stringLiteral "Headers are immutable")) |> ignore
+            else
+                let key = lowerName name
+                let raw = JsHeap.toString value
+                // Fetch trims HTTP whitespace, not all JS whitespace (not FF or NBSP).
+                let space c = c = 32L || c = 9L || c = 13L || c = 10L
+                let mutable start = 0L
+                let length = JsHeap.stringLength raw
+                let mutable finish = length
+                while start < finish && space (JsHeap.stringCharCodeAt raw start) do
+                    start <- start + 1L
+                while finish > start && space (JsHeap.stringCharCodeAt raw (finish - 1L)) do
+                    finish <- finish - 1L
+                let mutable i = start
+                while i < finish do
+                    let c = JsHeap.stringCharCodeAt raw i
+                    if c = 0L || c = 10L || c = 13L || c > 255L then
+                        JsHeap.throwValue (makeTypeError (JsHeap.stringLiteral "Invalid header value")) |> ignore
+                    i <- i + 1L
+                let text = if finish - start = length then raw else JsHeap.stringSlice raw start (finish - start)
+                let previous = if append then JsHeap.getOwnValueByKey map key else JsHeap.undefined()
+                let combined =
+                    if usable previous then JsHeap.concat (JsHeap.concat previous (JsHeap.stringLiteral ", ")) text
+                    else text
+                JsHeap.setByValue map key combined |> ignore
             JsHeap.undefined()
 
         and headersSet (arrowThis: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
@@ -279,8 +282,10 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             writeHeader arrowThis name value true
 
         and headersDelete (arrowThis: JsHeap.Value) (name: JsHeap.Value) =
-            if usable name then
-                let map = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.headersMap
+            let map = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.headersMap
+            if isObjectLike map && JsHeap.strictEquals (JsHeap.hiddenGet map JsHeap.HiddenSlot.headersMap) (JsHeap.stringLiteral "immutable") = JsHeap.bool true then
+                JsHeap.throwValue (makeTypeError (JsHeap.stringLiteral "Headers are immutable")) |> ignore
+            elif usable name then
                 JsHeap.setByValue map (lowerName name) (JsHeap.undefined()) |> ignore
             JsHeap.undefined()
 
@@ -1818,13 +1823,44 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.consoleLogValue message |> ignore
                 JsHeap.consoleLogNewline() |> ignore
 
+        and responseErrorStatic (_thisArg: JsHeap.Value) =
+            let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Response")
+            let proto = if isObjectLike ctor then JsHeap.get ctor (JsHeap.nameLiteral "prototype") else JsHeap.undefined()
+            let resp = if isObjectLike proto then JsHeap.newObjectWithPrototype proto else JsHeap.newObject()
+            let headers = makeHeaders (JsHeap.undefined())
+            let headersMap = JsHeap.hiddenGet headers JsHeap.HiddenSlot.headersMap
+            if isObjectLike headersMap then
+                JsHeap.hiddenSet headersMap JsHeap.HiddenSlot.headersMap (JsHeap.stringLiteral "immutable") |> ignore
+            JsHeap.hiddenSet resp JsHeap.HiddenSlot.responseBody (JsHeap.stringLiteral "") |> ignore
+            JsHeap.hiddenSet resp JsHeap.HiddenSlot.responseBodyChain (JsHeap.int 0L) |> ignore
+            JsHeap.set resp (JsHeap.nameLiteral "type") (JsHeap.stringLiteral "error") |> ignore
+            JsHeap.set resp (JsHeap.nameLiteral "status") (JsHeap.int 0L) |> ignore
+            JsHeap.set resp (JsHeap.nameLiteral "statusText") (JsHeap.stringLiteral "") |> ignore
+            JsHeap.set resp (JsHeap.nameLiteral "ok") (JsHeap.bool false) |> ignore
+            JsHeap.set resp (JsHeap.nameLiteral "headers") headers |> ignore
+            JsHeap.set resp (JsHeap.nameLiteral "body") (JsHeap.null_()) |> ignore
+            JsHeap.set resp (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool false) |> ignore
+            JsHeap.set resp (JsHeap.nameLiteral "redirected") (JsHeap.bool false) |> ignore
+            JsHeap.set resp (JsHeap.nameLiteral "url") (JsHeap.stringLiteral "") |> ignore
+            resp
+
         and responseJson (arrowThis: JsHeap.Value) =
             JsHeap.set arrowThis (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool true) |> ignore
             let jsonObject = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "JSON")
             let parse = JsHeap.get jsonObject (JsHeap.nameLiteral "parse")
-            let parsed = JsHeap.call1 parse jsonObject (responseBodyText arrowThis)
-            traceResponseJsonSummary arrowThis parsed
-            promiseResolve parsed
+            let rawText = responseBodyText arrowThis
+            let textLen = JsHeap.stringLength rawText
+            let text =
+                if textLen > 0L && JsHeap.stringCharCodeAt rawText 0L = 65279L then
+                    JsHeap.stringSlice rawText 1L (textLen - 1L)
+                else
+                    rawText
+            let parsed = JsHeap.call1Protected parse jsonObject text
+            if JsHeap.hasException() then
+                promiseReject (JsHeap.takeException())
+            else
+                traceResponseJsonSummary arrowThis parsed
+                promiseResolve parsed
 
         and responseArrayBuffer (arrowThis: JsHeap.Value) =
             JsHeap.set arrowThis (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool true) |> ignore
@@ -2723,6 +2759,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
         let responseCtorValue = JsHeap.constructorValue responseCtor (JsHeap.nameLiteral "Response")
         JsHeap.defineOwnData responseCtorValue (JsHeap.nameLiteral "prototype") responseProto |> ignore
         JsHeap.defineOwnData responseProto (JsHeap.nameLiteral "constructor") responseCtorValue |> ignore
+        JsHeap.defineOwnData responseCtorValue (JsHeap.nameLiteral "error") (JsHeap.functionValue responseErrorStatic (JsHeap.nameLiteral "Response.error")) |> ignore
         publish (JsHeap.nameLiteral "Response") responseCtorValue |> ignore
 
         let xhrProto =
@@ -3416,6 +3453,12 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.set fallback (JsHeap.nameLiteral "headers") headers |> ignore
                     JsHeap.set fallback (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool false) |> ignore
                     fallback
+            let respHeaders = JsHeap.get response (JsHeap.nameLiteral "headers")
+            let respHeadersMap =
+                if isObjectLike respHeaders then JsHeap.hiddenGet respHeaders JsHeap.HiddenSlot.headersMap
+                else JsHeap.undefined()
+            if isObjectLike respHeadersMap then
+                JsHeap.hiddenSet respHeadersMap JsHeap.HiddenSlot.headersMap (JsHeap.stringLiteral "immutable") |> ignore
             if chainId > 0L then
                 JsHeap.hiddenSet response JsHeap.HiddenSlot.responseBodyChain (JsHeap.int chainId) |> ignore
                 JsHeap.set response (JsHeap.nameLiteral "body") (makeReadableStreamFromLazyBody response) |> ignore

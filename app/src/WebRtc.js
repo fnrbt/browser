@@ -699,7 +699,13 @@
   var RTCPeerConnection = function RTCPeerConnection(config) {
     initEmitter(this);
     var normalized = normalizeRtcConfig(config);
-    var res = rpc(0, 'createPeerConnection', { iceServers: normalized.iceServers });
+    var res = rpc(0, 'createPeerConnection', {
+      iceServers: normalized.iceServers,
+      iceTransportPolicy: normalized.iceTransportPolicy,
+      bundlePolicy: normalized.bundlePolicy,
+      rtcpMuxPolicy: normalized.rtcpMuxPolicy,
+      iceCandidatePoolSize: normalized.iceCandidatePoolSize
+    });
     if (!res || !res.ok || !(res.pcId > 0)) {
       throw new Error((res && res.error) || 'Failed to create RTCPeerConnection');
     }
@@ -1064,14 +1070,36 @@
         return this._srcObject !== undefined ? this._srcObject : null;
       },
       set: function (stream) {
+        var self = this;
         var prev = this._srcObject || null;
         var next = stream || null;
         if (prev && prev !== next) {
+          if (this._srcObjectAddTrackListener && typeof prev.removeEventListener === 'function') {
+            prev.removeEventListener('addtrack', this._srcObjectAddTrackListener);
+          }
+          hide(this, '_srcObjectAddTrackListener', null);
           var prevTrackId = getVideoTrackId(prev);
           if (prevTrackId) rpc(0, 'bindVideoTrack', { trackId: prevTrackId, nodeId: 0 });
         }
         hide(this, '_srcObject', next);
+        if (typeof this.__browserBindSrcObject === 'function') {
+          this.__browserBindSrcObject(!!next);
+        }
         if (next) {
+          if (prev !== next && typeof next.addEventListener === 'function') {
+            var onAddTrack = function (ev) {
+              if (self._srcObject !== next) return;
+              if (ev && ev.track && ev.track.kind !== 'video') return;
+              var nodeId = typeof self.__browserNodeId === 'function' ? (self.__browserNodeId() | 0) : 0;
+              if (nodeId <= 0) return;
+              var trackId = getVideoTrackId(next) || (ev && ev.track && ev.track.id ? String(ev.track.id) : '');
+              if (trackId) {
+                rpc(0, 'bindVideoTrack', { trackId: trackId, nodeId: nodeId });
+              }
+            };
+            hide(this, '_srcObjectAddTrackListener', onAddTrack);
+            next.addEventListener('addtrack', onAddTrack);
+          }
           var nodeId = typeof this.__browserNodeId === 'function' ? (this.__browserNodeId() | 0) : 0;
           var nextTrackId = getVideoTrackId(next);
           if (nextTrackId && nodeId > 0) {

@@ -65,6 +65,7 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
     let mutable sockets = new App.DocumentSocketServices.Session(?onReady = onReady)
     let mutable rtc = new Platform.WebRtcManager.Session(?onReady = onReady)
     let mutable sharedCanvas : App.EngineProcessTransport.SharedCanvasShm option = None
+    let mutable sharedDisplayList : App.EngineProcessTransport.SharedDisplayListShm.Channel option = None
     let mutable lazyCanvasFd = -1
     let mutable lazyCanvasPtr = 0n
     let mutable lazyCanvasCapacity = 0
@@ -132,6 +133,33 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                         lazyCanvasCapacity <- 0
                         0
                 else 0
+
+    let ensureLazyDisplayListShm (requestedStride: int) : int =
+        if not (OperatingSystem.IsLinux()) || Environment.GetEnvironmentVariable("BROWSER_DL_SHM") <> "1" then 0
+        else
+            let stride =
+                if requestedStride <= 0 then App.EngineProcessTransport.SharedDisplayListShm.DefaultSlotStride
+                else min App.EngineProcessTransport.SharedDisplayListShm.MaxSlotBytes ((requestedStride + 4095) &&& ~~~4095)
+            match sharedDisplayList with
+            | Some ch when ch.SlotStride >= stride ->
+                let dup = ch.DupFd()
+                if dup >= 0 then
+                    App.EngineProcessSupervisor.attachOutgoingFds [| dup |]
+                    ch.SlotStride
+                else 0
+            | Some _ -> 0
+            | None ->
+                match App.EngineProcessTransport.SharedDisplayListShm.Channel.Create(stride) with
+                | Some ch ->
+                    let dup = ch.DupFd()
+                    if dup >= 0 then
+                        sharedDisplayList <- Some ch
+                        App.EngineProcessSupervisor.attachOutgoingFds [| dup |]
+                        ch.SlotStride
+                    else
+                        (ch :> IDisposable).Dispose()
+                        0
+                | None -> 0
 
     let notify() =
         match onReady with
@@ -216,13 +244,14 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
             | _ ->
                 if lazyCanvasPtr <> 0n && lazyCanvasCapacity > 0 then
                     host.SetSharedCanvas(lazyCanvasPtr, lazyCanvasCapacity))
+    member _.SharedDisplayList : App.EngineProcessTransport.SharedDisplayListShm.Channel option = sharedDisplayList
     member _.ResolveImage(handle: int) = host.ResolveImage(handle)
     member _.HasVideoFrame = host.HasVideoFrame
     member _.HasPendingWork =
         lock gate (fun () ->
             disposed = 0 && (completed.Count > 0 || sockets.TryPeekEvent().IsSome || rtc.HasPendingEvents
                              || host.HasReadyScriptFetches || host.HasReadyWebFonts || host.HasReadyMedia
-                             || host.HasWorkerEvents))
+                             || host.HasDirtyWebRtcFrames || host.HasWorkerEvents))
 
     member _.HandleAsync(payload: byte[], cancellationToken: CancellationToken) : Task<byte[]> =
         try
@@ -396,6 +425,13 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                             let requestedBytes = W.readInt r
                             let capacity = ensureLazyCanvasShm requestedBytes
                             response (fun w -> W.writeInt w capacity)
+                        | 13 ->
+                            // Lazy double-buffered `memfd` SharedDisplayListShm allocation (broker op 13).
+                            // Request:  [Version: u8][13: u8][requestedSlotStride: i32 LE]
+                            // Response: [Version: u8][0: u8][actualSlotStride: i32 LE] + optional SCM_RIGHTS fd.
+                            let requestedStride = W.readInt r
+                            let actualStride = ensureLazyDisplayListShm requestedStride
+                            response (fun w -> W.writeInt w actualStride)
                         | _ -> failwith "Unknown native operation"
                     sr.Finish()
                     result)
@@ -420,6 +456,8 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                             host.SetSharedCanvas(0n, 0)
                             sharedCanvas |> Option.iter (fun s -> (s :> IDisposable).Dispose())
                             sharedCanvas <- None
+                            sharedDisplayList |> Option.iter (fun ch -> (ch :> IDisposable).Dispose())
+                            sharedDisplayList <- None
                             disposeLazyCanvas ()
                             (host :> IDisposable).Dispose()
                             (media :> IDisposable).Dispose()

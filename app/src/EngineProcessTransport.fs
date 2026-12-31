@@ -431,8 +431,28 @@ module SharedFontShm =
                         disposed <- true
                         if ptr <> 0n then LinuxIpc.munmapShared ptr TotalBytes)
 
-/// Double-buffered sparse memfd command buffer scaffolding for DisplayList SHM (P1/P2/P3).
-/// Cache-line separated control page: producer writes 0x40..0x7F, consumer writes 0x80..0xBF.
+/// Double-buffered sparse memfd command buffer for DisplayList SHM (P1/P2/P3).
+///
+/// Exact memory layout (zero overlap with the 128-byte "DSL1" payload header):
+///   Control page [0x0000 .. 0x0FFF] (4096 bytes):
+///     0x00 .. 0x1B: immutable header (Magic="BDL1", Version=1, SlotCount=2, SlotStride,
+///                   Slot0Offset=0x1000, Slot1Offset=0x1000+SlotStride, Flags)
+///     0x40 .. 0x57: producer cache line (PublishedGen:i64, PublishedSlot:i32,
+///                   ProducerState:i32, PublishedFrameId:i64)
+///     0x80 .. 0x8F: consumer cache line (ConsumerAckGen:i64, ConsumerPinnedSlot:i32, Closed:i32)
+///     0x100 .. 0x13F: slot 0 metadata (64-byte cache-line aligned)
+///     0x140 .. 0x17F: slot 1 metadata (64-byte cache-line aligned)
+///       Slot metadata entry layout (40 bytes used, 64-byte stride):
+///         +0x00: State:i32 (0=free, 1=writing, 2=ready)
+///         +0x04: ByteLen:i32
+///         +0x08: Gen:i64
+///         +0x10: FrameId:i64
+///         +0x18: BaseFrameId:i64
+///         +0x20: Flags:u32
+///         +0x24: SlotMagic:u32 ("BDLS" = 0x534C4442u, distinct from payload "DSL1")
+///   Data slots (page-aligned, full SlotStride capacity, zero outer slot header):
+///     Slot 0: [HeaderBytes .. HeaderBytes + SlotStride - 1] -> byte 0 is "DSL1" byte 0
+///     Slot 1: [HeaderBytes + SlotStride .. HeaderBytes + 2*SlotStride - 1] -> byte 0 is "DSL1" byte 0
 module SharedDisplayListShm =
     [<Literal>]
     let Magic = 0x314C4442u // "BDL1"
@@ -447,9 +467,13 @@ module SharedDisplayListShm =
     [<Literal>]
     let MaxSlotBytes = 64 * 1024 * 1024
     [<Literal>]
-    let SlotMagic = 0x314C5344u // "DSL1"
+    let SlotMagic = 0x534C4442u // "BDLS" (outer slot metadata magic; distinct from payload "DSL1" 0x314C5344u)
     [<Literal>]
-    let SlotHeaderBytes = 128
+    let SlotHeaderBytes = 0 // outer metadata lives in control page at 0x100/0x140; sBase starts directly at "DSL1"
+
+    /// Feature flag for live DisplayList SHM (BROWSER_DL_SHM=1; default off).
+    let isDlShmEnabled () : bool =
+        Environment.GetEnvironmentVariable("BROWSER_DL_SHM") = "1"
 
     // Control page offsets
     [<Literal>]
@@ -481,21 +505,25 @@ module SharedDisplayListShm =
     [<Literal>]
     let private OffClosed = 0x8C
 
-    // Slot header offsets (128 bytes)
+    // Control-page per-slot metadata table (cache-line separated; no overlap with payload "DSL1" header)
     [<Literal>]
-    let private SlotOffMagic = 0x00
+    let private SlotMeta0Offset = 0x100
     [<Literal>]
-    let private SlotOffState = 0x04
+    let private SlotMeta1Offset = 0x140
     [<Literal>]
-    let private SlotOffGen = 0x08
+    let private SlotMetaOffState = 0x00
     [<Literal>]
-    let private SlotOffFrameId = 0x10
+    let private SlotMetaOffByteLen = 0x04
     [<Literal>]
-    let private SlotOffBaseFrameId = 0x18
+    let private SlotMetaOffGen = 0x08
     [<Literal>]
-    let private SlotOffFlags = 0x20
+    let private SlotMetaOffFrameId = 0x10
     [<Literal>]
-    let private SlotOffByteLen = 0x58
+    let private SlotMetaOffBaseFrameId = 0x18
+    [<Literal>]
+    let private SlotMetaOffFlags = 0x20
+    [<Literal>]
+    let private SlotMetaOffMagic = 0x24
 
     [<Struct>]
     type SlotRef =
@@ -518,11 +546,15 @@ module SharedDisplayListShm =
             let off = if slotIdx = 0 then HeaderBytes else HeaderBytes + slotStride
             basePtr + nativeint off
 
+        let slotMeta (slotIdx: int) : nativeint =
+            let off = if slotIdx = 0 then SlotMeta0Offset else SlotMeta1Offset
+            basePtr + nativeint off
+
         static member Create(slotStride: int) : Channel option =
             if not (OperatingSystem.IsLinux()) then None
             else
                 let stride = if slotStride <= 0 then DefaultSlotStride else min MaxSlotBytes ((slotStride + 4095) &&& ~~~4095)
-                if stride <= SlotHeaderBytes then None
+                if stride <= 0 then None
                 else
                     let total = int64 HeaderBytes + int64 SlotCount * int64 stride
                     let mutable mfd = -1
@@ -544,6 +576,14 @@ module SharedDisplayListShm =
                         Marshal.WriteInt64(ptr, OffConsumerAckGen, 0L)
                         Marshal.WriteInt32(ptr, OffConsumerPinnedSlot, -1)
                         Marshal.WriteInt32(ptr, OffClosed, 0)
+                        for metaOff in [| SlotMeta0Offset; SlotMeta1Offset |] do
+                            Marshal.WriteInt32(ptr, metaOff + SlotMetaOffState, 0)
+                            Marshal.WriteInt32(ptr, metaOff + SlotMetaOffByteLen, 0)
+                            Marshal.WriteInt64(ptr, metaOff + SlotMetaOffGen, 0L)
+                            Marshal.WriteInt64(ptr, metaOff + SlotMetaOffFrameId, 0L)
+                            Marshal.WriteInt64(ptr, metaOff + SlotMetaOffBaseFrameId, 0L)
+                            Marshal.WriteInt32(ptr, metaOff + SlotMetaOffFlags, 0)
+                            Marshal.WriteInt32(ptr, metaOff + SlotMetaOffMagic, 0)
                         Thread.MemoryBarrier()
                         Some (new Channel(ptr, stride, total, mfd))
                     with _ ->
@@ -577,7 +617,7 @@ module SharedDisplayListShm =
                     None
 
         member _.SlotStride = slotStride
-        member _.SlotDataCapacity = slotStride - SlotHeaderBytes
+        member _.SlotDataCapacity = slotStride
 
         member _.DupFd() : int =
             let cur = Volatile.Read(&fd)
@@ -586,6 +626,7 @@ module SharedDisplayListShm =
             else -1
 
         /// Begin writing the next free ping-pong slot; returns (slotIdx, dataPtr, dataCap) or ValueNone if busy/closed.
+        /// dataPtr points directly at byte 0 of the slot (where the "DSL1" payload header starts).
         member _.BeginWrite() : struct (int * nativeint * int) voption =
             if Volatile.Read(&disposed) <> 0 || Volatile.Read(&Unsafe.AsRef<int32>((basePtr + nativeint OffClosed).ToPointer())) <> 0 then
                 ValueNone
@@ -593,31 +634,57 @@ module SharedDisplayListShm =
                 let s = if lastPublishedSlot = 0 then 1 else 0
                 let ackGen = Volatile.Read(&Unsafe.AsRef<int64>((basePtr + nativeint OffConsumerAckGen).ToPointer()))
                 let pinned = Volatile.Read(&Unsafe.AsRef<int32>((basePtr + nativeint OffConsumerPinnedSlot).ToPointer()))
-                let sBase = slotBase s
-                let sGen = Volatile.Read(&Unsafe.AsRef<int64>((sBase + nativeint SlotOffGen).ToPointer()))
+                let sMeta = slotMeta s
+                let sGen = Volatile.Read(&Unsafe.AsRef<int64>((sMeta + nativeint SlotMetaOffGen).ToPointer()))
                 if sGen > ackGen || pinned = s then
                     ValueNone
                 else
-                    Volatile.Write(&Unsafe.AsRef<int32>((sBase + nativeint SlotOffState).ToPointer()), 1)
+                    Volatile.Write(&Unsafe.AsRef<int32>((sMeta + nativeint SlotMetaOffState).ToPointer()), 1)
                     Volatile.Write(&Unsafe.AsRef<int32>((basePtr + nativeint OffProducerState).ToPointer()), 1)
                     Thread.MemoryBarrier()
-                    ValueSome struct (s, sBase + nativeint SlotHeaderBytes, slotStride - SlotHeaderBytes)
+                    ValueSome struct (s, slotBase s, slotStride)
+
+        /// Copy raw payload segments sequentially into a slot obtained from BeginWrite().
+        member _.WriteSegments(slotIdx: int, dataPtr: nativeint, segments: ArraySegment<byte>[], totalBytes: int) : unit =
+            if Volatile.Read(&disposed) <> 0 then invalidOp "SharedDisplayListShm channel is disposed"
+            if slotIdx < 0 || slotIdx >= SlotCount then invalidArg (nameof slotIdx) "Invalid slot index"
+            if dataPtr <> slotBase slotIdx then invalidArg (nameof dataPtr) "dataPtr does not match slot base"
+            if totalBytes < 0 || totalBytes > slotStride then invalidArg (nameof totalBytes) "Invalid total byte length"
+            if isNull segments then nullArg (nameof segments)
+            let mutable dst = dataPtr
+            let mutable written = 0
+            for i = 0 to segments.Length - 1 do
+                let seg = segments.[i]
+                let count = seg.Count
+                if count < 0 then invalidArg (nameof segments) "Negative segment count"
+                if count > 0 then
+                    if isNull seg.Array || seg.Offset < 0 || seg.Offset > seg.Array.Length - count then
+                        invalidArg (nameof segments) "Invalid segment bounds"
+                    if count > totalBytes - written then
+                        invalidArg (nameof segments) "Segments exceed totalBytes"
+                    let srcArr = seg.Array
+                    use srcPin = fixed &srcArr.[seg.Offset]
+                    Buffer.MemoryCopy(NativePtr.toVoidPtr srcPin, dst.ToPointer(), int64 count, int64 count)
+                    dst <- dst + nativeint count
+                    written <- written + count
+            if written <> totalBytes then
+                invalidArg (nameof segments) "Segments total length does not match totalBytes"
 
         /// Commit a completed slot and publish its generation to the consumer; returns the published generation.
         member _.Commit(slotIdx: int, frameId: int64, baseFrameId: int64, flags: uint32, byteLen: int) : int64 =
             if slotIdx < 0 || slotIdx >= SlotCount then invalidArg (nameof slotIdx) "Invalid slot index"
-            if byteLen < 0 || byteLen > slotStride - SlotHeaderBytes then invalidArg (nameof byteLen) "Invalid slot byte length"
+            if byteLen < 0 || byteLen > slotStride then invalidArg (nameof byteLen) "Invalid slot byte length"
             let gen = nextGen + 1L
             nextGen <- gen
-            let sBase = slotBase slotIdx
-            Marshal.WriteInt32(sBase, SlotOffMagic, int SlotMagic)
-            Marshal.WriteInt64(sBase, SlotOffFrameId, frameId)
-            Marshal.WriteInt64(sBase, SlotOffBaseFrameId, baseFrameId)
-            Marshal.WriteInt32(sBase, SlotOffFlags, int flags)
-            Marshal.WriteInt32(sBase, SlotOffByteLen, byteLen)
+            let sMeta = slotMeta slotIdx
+            Marshal.WriteInt32(sMeta, SlotMetaOffMagic, int SlotMagic)
+            Marshal.WriteInt32(sMeta, SlotMetaOffByteLen, byteLen)
+            Marshal.WriteInt64(sMeta, SlotMetaOffFrameId, frameId)
+            Marshal.WriteInt64(sMeta, SlotMetaOffBaseFrameId, baseFrameId)
+            Marshal.WriteInt32(sMeta, SlotMetaOffFlags, int flags)
             Thread.MemoryBarrier()
-            Volatile.Write(&Unsafe.AsRef<int64>((sBase + nativeint SlotOffGen).ToPointer()), gen)
-            Volatile.Write(&Unsafe.AsRef<int32>((sBase + nativeint SlotOffState).ToPointer()), 2)
+            Volatile.Write(&Unsafe.AsRef<int64>((sMeta + nativeint SlotMetaOffGen).ToPointer()), gen)
+            Volatile.Write(&Unsafe.AsRef<int32>((sMeta + nativeint SlotMetaOffState).ToPointer()), 2)
             Thread.MemoryBarrier()
             Volatile.Write(&Unsafe.AsRef<int32>((basePtr + nativeint OffPublishedSlot).ToPointer()), slotIdx)
             Volatile.Write(&Unsafe.AsRef<int64>((basePtr + nativeint OffPublishedFrameId).ToPointer()), frameId)
@@ -626,29 +693,42 @@ module SharedDisplayListShm =
             lastPublishedSlot <- slotIdx
             gen
 
-        /// Read a committed slot view if its generation and magic match and bounds are valid.
+        /// Read a committed slot view if its generation and outer metadata magic match and bounds are valid.
         member _.TryReadSlot(gen: int64, slotIdx: int) : SlotRef voption =
             if Volatile.Read(&disposed) <> 0 || gen <= 0L || slotIdx < 0 || slotIdx >= SlotCount then
                 ValueNone
             else
-                let sBase = slotBase slotIdx
-                let sState = Volatile.Read(&Unsafe.AsRef<int32>((sBase + nativeint SlotOffState).ToPointer()))
-                let sGen = Volatile.Read(&Unsafe.AsRef<int64>((sBase + nativeint SlotOffGen).ToPointer()))
+                let sMeta = slotMeta slotIdx
+                let sState = Volatile.Read(&Unsafe.AsRef<int32>((sMeta + nativeint SlotMetaOffState).ToPointer()))
+                let sGen = Volatile.Read(&Unsafe.AsRef<int64>((sMeta + nativeint SlotMetaOffGen).ToPointer()))
                 Thread.MemoryBarrier()
                 if sState <> 2 || sGen <> gen then ValueNone
-                elif uint32 (Marshal.ReadInt32(sBase, SlotOffMagic)) <> SlotMagic then ValueNone
+                elif uint32 (Marshal.ReadInt32(sMeta, SlotMetaOffMagic)) <> SlotMagic then ValueNone
                 else
-                    let byteLen = Marshal.ReadInt32(sBase, SlotOffByteLen)
-                    if byteLen < 0 || byteLen > slotStride - SlotHeaderBytes then ValueNone
+                    let byteLen = Marshal.ReadInt32(sMeta, SlotMetaOffByteLen)
+                    if byteLen < 0 || byteLen > slotStride then ValueNone
                     else
                         ValueSome {
                             SlotIndex = slotIdx
                             Gen = gen
-                            FrameId = Marshal.ReadInt64(sBase, SlotOffFrameId)
-                            BaseFrameId = Marshal.ReadInt64(sBase, SlotOffBaseFrameId)
-                            Flags = uint32 (Marshal.ReadInt32(sBase, SlotOffFlags))
-                            DataPtr = sBase + nativeint SlotHeaderBytes
+                            FrameId = Marshal.ReadInt64(sMeta, SlotMetaOffFrameId)
+                            BaseFrameId = Marshal.ReadInt64(sMeta, SlotMetaOffBaseFrameId)
+                            Flags = uint32 (Marshal.ReadInt32(sMeta, SlotMetaOffFlags))
+                            DataPtr = slotBase slotIdx
                             ByteLen = byteLen }
+
+        /// Pin a slot on the consumer side so the producer will not overwrite it until UnpinSlot().
+        member _.PinSlot(slotIdx: int) : unit =
+            if slotIdx < 0 || slotIdx >= SlotCount then invalidArg (nameof slotIdx) "Invalid slot index"
+            if Volatile.Read(&disposed) = 0 then
+                Volatile.Write(&Unsafe.AsRef<int32>((basePtr + nativeint OffConsumerPinnedSlot).ToPointer()), slotIdx)
+                Thread.MemoryBarrier()
+
+        /// Release the consumer-side slot pin.
+        member _.UnpinSlot() : unit =
+            if Volatile.Read(&disposed) = 0 then
+                Thread.MemoryBarrier()
+                Volatile.Write(&Unsafe.AsRef<int32>((basePtr + nativeint OffConsumerPinnedSlot).ToPointer()), -1)
 
         member _.AckGen(gen: int64) : unit =
             if Volatile.Read(&disposed) = 0 then

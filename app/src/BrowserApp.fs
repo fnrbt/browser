@@ -241,13 +241,26 @@ let mutable private waylandBackend = false
 // runs on the loop) and rendered from there; at most one is outstanding.
 let private loopThreadRedraws (window: IWindow) : IWindow =
     let mutable posted = 0
+    let mutable dirty = 0
+    let rec schedule () =
+        window.SetTimeout(0, fun () ->
+            Threading.Volatile.Write(&dirty, 0)
+            try
+                window.RequestRedraw()
+            finally
+                if Threading.Interlocked.Exchange(&dirty, 0) <> 0 then
+                    schedule ()
+                else
+                    Threading.Volatile.Write(&posted, 0)
+                    if Threading.Volatile.Read(&dirty) <> 0
+                       && Threading.Interlocked.Exchange(&posted, 1) = 0 then
+                        schedule ()) |> ignore
     { new IWindow with
         member _.Run(onInput, onRender) = window.Run(onInput, onRender)
         member _.RequestRedraw() =
+            Threading.Volatile.Write(&dirty, 1)
             if Threading.Interlocked.Exchange(&posted, 1) = 0 then
-                window.SetTimeout(0, fun () ->
-                    Threading.Volatile.Write(&posted, 0)
-                    window.RequestRedraw()) |> ignore
+                schedule ()
         member _.SetTimeout(delay, callback) = window.SetTimeout(delay, callback)
         member _.ClearTimeout(id) = window.ClearTimeout(id)
         member _.Close() = window.Close()
@@ -294,6 +307,7 @@ type TabState = {
     mutable VmFrameOps: int64
     mutable VmPumpPending: bool
     mutable VmWakeAt: int64
+    mutable VmUnchangedPumps: int
     mutable VmWakeTimer: System.Threading.Timer option
     mutable VmRedirectsRemaining: int
     mutable VmConsoleHistory: (string * float) list
@@ -327,6 +341,7 @@ let private createTabState () : TabState = {
     VmFrameOps = -1L
     VmPumpPending = false
     VmWakeAt = Int64.MaxValue
+    VmUnchangedPumps = 0
     VmWakeTimer = None
     VmRedirectsRemaining = 5
     VmConsoleHistory = []
@@ -358,6 +373,7 @@ let private closeVmTab (tab: TabState) =
     tab.VmWakeTimer |> Option.iter (fun timer -> timer.Dispose())
     tab.VmWakeTimer <- None
     tab.VmWakeAt <- Int64.MaxValue
+    tab.VmUnchangedPumps <- 0
     tab.VmDocument |> Option.iter (fun owner -> owner.Dispose())
     tab.VmDocument <- None
 
@@ -766,7 +782,7 @@ let private navigateVmJavascript (state: BrowserState) (tab: TabState) url =
 
 /// Window operations emitted by a VM document are applied only after returning
 /// from JIT code, so navigation cannot reenter an active document call.
-let private processVmWindowCommands (state: BrowserState) (tab: TabState) (document: App.EngineDocumentSession.Session) =
+let private processVmWindowCommandsCore (state: BrowserState) (tab: TabState) (document: App.EngineDocumentSession.Session) : bool =
     let mutable navigating = false
     let commands = document.TakeWindowCommands()
     let active = isActiveTab state tab
@@ -809,6 +825,10 @@ let private processVmWindowCommands (state: BrowserState) (tab: TabState) (docum
                 let baseY = if relative then tab.ContentScrollY.Peek() else 0.0
                 tab.ContentScrollX.Value <- max 0.0 (baseX + x * zoom)
                 tab.ContentScrollY.Value <- max 0.0 (min maxY (baseY + y * zoom))
+    not commands.IsEmpty
+
+let private processVmWindowCommands (state: BrowserState) (tab: TabState) (document: App.EngineDocumentSession.Session) =
+    ignore (processVmWindowCommandsCore state tab document)
 
 let mutable private measurementInputs: App.EngineVmInputs.ReplayInputs option = None
 let mutable private measurementOps: Browser.DrawOp.DrawOp list option = None
@@ -1074,21 +1094,58 @@ let private vmFrameCurrentAt (state: BrowserState) (tab: TabState) (owner: App.E
     let view = width, height, state.ZoomLevel, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
     tab.VmFrameCurrent && tab.VmView = Some view && not owner.IsBusy && not tab.ContentDirty
 
+let private copyCmdBufSlice (slice: Browser.VmWire.CmdBufSlice) : Browser.VmWire.CmdBufSlice =
+    let copy = Array.zeroCreate<byte> slice.SlotLength
+    if slice.SlotLength > 0 then
+        System.Buffer.BlockCopy(slice.Bytes, slice.SlotOffset, copy, 0, slice.SlotLength)
+    { slice with Bytes = copy; SlotOffset = 0 }
+
 let private commitVmFrameCore (state: BrowserState) (tab: TabState) generation
                               (width, height, zoom, scrollX, scrollY) (frame: App.EngineVm.Frame) (translateDisplayList: bool) =
     if tab.VmGeneration = generation then
+        let sessionOpt = vmSession tab
+        let resolveImage =
+            match sessionOpt with
+            | Some session -> session.ResolveImage
+            | None -> fun _ -> null
+        let prevView = tab.VmView
+        let prevHeight = tab.ContentHeight
+        let prevWidth = tab.ContentWidth
+        let prevScrollX = tab.ContentScrollX.Peek()
+        let prevScrollY = tab.ContentScrollY.Peek()
+        let prevBg = tab.VmBackground
+        let prevScrollbarWidth = tab.VmScrollbarWidth
+        let prevScrollbarColor = tab.VmScrollbarColor
+        let prevTitle = tab.VmTitle
+        let prevReady = tab.VmFrameReady
         tab.VmWakeAt <- Int64.MaxValue
-        if measurementInputs.IsSome then measurementOps <- Some frame.Ops
+        if frame.OpsUnchanged && frame.Ready then
+            tab.VmUnchangedPumps <- min 1000 (tab.VmUnchangedPumps + 1)
+        else
+            tab.VmUnchangedPumps <- 0
+        if measurementInputs.IsSome then
+            measurementOps <-
+                match frame.CmdBuf with
+                | Some slice -> Some (Browser.VmWire.decodeDrawOpsFromCmdBuf slice resolveImage)
+                | None -> Some frame.Ops
         let zoomChanged =
-            match tab.VmView with
+            match prevView with
             | Some (_, _, oldZoom, _, _) -> oldZoom <> zoom
             | None -> true
-        tab.VmView <- Some (width, height, zoom, scrollX, scrollY)
+        let nextView = Some (width, height, zoom, scrollX, scrollY)
+        tab.VmView <- nextView
+        let prevScrollable = if not zoomChanged then Some tab.ContentScrollable else None
+        let mutable translated = false
         if translateDisplayList then
             if zoomChanged || not frame.OpsUnchanged then
+                translated <- true
                 tab.ContentScrollable <-
                     App.EngineAttribution.time "detail.ui.translate" (fun () ->
-                        Browser.RenderService.translateScrollable zoom frame.Ops)
+                        match frame.CmdBuf with
+                        | Some slice ->
+                            Browser.RenderService.translateScrollableFromCmdBufWithPrev prevScrollable zoom slice resolveImage
+                        | None ->
+                            Browser.RenderService.translateScrollableWithPrev prevScrollable zoom frame.Ops)
             tab.ContentCmds <- Browser.RenderService.resolveForComposition (scrollX / zoom) (scrollY / zoom) tab.ContentScrollable
         tab.ContentHeight <- max (float height / zoom) frame.ContentHeight
         tab.ContentWidth <- max (float width / zoom) frame.ContentWidth
@@ -1099,20 +1156,41 @@ let private commitVmFrameCore (state: BrowserState) (tab: TabState) generation
                 tab.ContentScrollX.Value <- max 0.0 (min (tab.ContentWidth * zoom - float width) scrollX)
             if tab.ContentScrollY.Peek() = scrollY then
                 tab.ContentScrollY.Value <- max 0.0 (min (tab.ContentHeight * zoom - float height) scrollY)
-        tab.VmBackground <- { R = frame.Background.R; G = frame.Background.G
-                              B = frame.Background.B; A = frame.Background.A }
-        tab.VmScrollbarWidth <- frame.ScrollbarWidth
-        tab.VmScrollbarColor <-
+        let nextBg = { R = frame.Background.R; G = frame.Background.G
+                       B = frame.Background.B; A = frame.Background.A }
+        let nextScrollbarColor =
             frame.ScrollbarColor |> Option.map (fun (thumb, track) ->
                 ({ R = thumb.R; G = thumb.G; B = thumb.B; A = thumb.A },
                  { R = track.R; G = track.G; B = track.B; A = track.A }))
+        tab.VmBackground <- nextBg
+        tab.VmScrollbarWidth <- frame.ScrollbarWidth
+        tab.VmScrollbarColor <- nextScrollbarColor
         tab.VmTitle <- frame.Title
         tab.VmFrameReady <- frame.Ready
         tab.VmFrameCurrent <- frame.Ready
         tab.VmFrameOps <- (match tab.VmDocument with Some owner -> owner.Started | None -> -1L)
         if not frame.Ready then tab.ContentDirty <- true
-        vmSession tab |> Option.iter (processVmWindowCommands state tab)
-        state.WakeDriver()
+        let hadCommands =
+            match sessionOpt with
+            | Some session -> processVmWindowCommandsCore state tab session
+            | None -> false
+        let changed =
+            translated
+            || not frame.Ready
+            || not frame.OpsUnchanged
+            || zoomChanged
+            || prevView <> nextView
+            || prevReady <> frame.Ready
+            || prevHeight <> tab.ContentHeight
+            || prevWidth <> tab.ContentWidth
+            || prevScrollX <> tab.ContentScrollX.Peek()
+            || prevScrollY <> tab.ContentScrollY.Peek()
+            || prevBg <> nextBg
+            || prevScrollbarWidth <> frame.ScrollbarWidth
+            || prevScrollbarColor <> nextScrollbarColor
+            || prevTitle <> frame.Title
+            || hadCommands
+        if changed then state.WakeDriver()
 
 let private commitVmFrame (state: BrowserState) (tab: TabState) generation view (frame: App.EngineVm.Frame) =
     commitVmFrameCore state tab generation view frame true
@@ -1167,6 +1245,7 @@ let private readyVmView (state: BrowserState) (tab: TabState)
     let mutable drainedPostViewportWork = false
     let mutable lastTranslatedAtMs = -1000L
     let mutable pendingOps = None
+    let mutable pendingCmdBuf : Browser.VmWire.CmdBufSlice option = None
     let mutable pumpedSinceFrame = false
     let mutable finalFrameUsed = false
     let mutable hasCommittedFrame = false
@@ -1192,7 +1271,7 @@ let private readyVmView (state: BrowserState) (tab: TabState)
           WorkVersion = owner.WorkVersion
           Width = frame.ContentWidth
           Height = frame.ContentHeight
-          OpsCount = frame.Ops.Length
+          OpsCount = if frame.CmdBuf.IsSome then frame.CmdBufOpCount else frame.Ops.Length
           Title = frame.Title }
     while not ready && tab.VmGeneration = generation do
         if clock.ElapsedMilliseconds > readyFrameLimitMs then
@@ -1230,16 +1309,29 @@ let private readyVmView (state: BrowserState) (tab: TabState)
                     lastTranslatedAtMs <- nowMs
                     if not frame.OpsUnchanged then
                         pendingOps <- None
+                        pendingCmdBuf <- None
                         frame
                     else
-                        match pendingOps with
-                        | Some ops ->
+                        match pendingCmdBuf with
+                        | Some slice ->
+                            pendingCmdBuf <- None
                             pendingOps <- None
-                            { frame with Ops = ops; OpsUnchanged = false }
-                        | None -> frame
+                            { frame with CmdBuf = Some slice; CmdBufOpCount = slice.RootOpCount; OpsUnchanged = false }
+                        | None ->
+                            match pendingOps with
+                            | Some ops ->
+                                pendingOps <- None
+                                { frame with Ops = ops; OpsUnchanged = false }
+                            | None -> frame
                 else
                     if not frame.OpsUnchanged then
-                        pendingOps <- Some frame.Ops
+                        match frame.CmdBuf with
+                        | Some slice ->
+                            pendingCmdBuf <- Some (copyCmdBufSlice slice)
+                            pendingOps <- None
+                        | None ->
+                            pendingOps <- Some frame.Ops
+                            pendingCmdBuf <- None
                     frame
             do! owner.OnDriverAsync(fun () ->
                 commitVmFrameCore state tab generation view commitFrame shouldTranslate
@@ -1405,7 +1497,7 @@ let private pumpVmTabAsync (state: BrowserState) (tab: TabState) : System.Thread
                     | None ->
                         vmSession tab |> Option.iter (processVmWindowCommands state tab)
                         tab.ContentDirty <- true
-                    state.WakeDriver()),
+                        state.WakeDriver()),
             onSuperseded = (fun _ ->
                 if tab.VmGeneration = generation then
                     tab.VmPumpPending <- false)) :> System.Threading.Tasks.Task
@@ -1424,27 +1516,33 @@ let private drainVmCompletionsCore (allowAutoPump: bool) (state: BrowserState) =
                 match vmSession tab with
                 | Some session when measurementInputs.IsNone ->
                     let now = Environment.TickCount64
+                    let hasWork = owner.TakeWork()
+                    let hasPending = session.HasPendingWork
                     let nextDelay =
                         let timerDelay = session.NextWakeDelayMs
-                        let animRem = session.FiniteAnimationRemainingMs
+                        let animRem = if isActiveTab state tab then session.FiniteAnimationRemainingMs else 0
                         if animRem > 0 then
                             let animDelay = min 16 animRem
                             if timerDelay >= 0 then min timerDelay animDelay else animDelay
                         else timerDelay
                     if tab.VmWakeAt = Int64.MaxValue && nextDelay >= 0 then
-                        let delay = nextDelay
+                        let delay =
+                            if nextDelay = 0 && tab.VmUnchangedPumps > 0 && not hasWork && not hasPending then
+                                min 16 (tab.VmUnchangedPumps * 4)
+                            else nextDelay
                         tab.VmWakeAt <- now + int64 delay
                         let timer =
                             match tab.VmWakeTimer with
                             | Some timer -> timer
                             | None ->
                                 let timer = new System.Threading.Timer(
-                                                System.Threading.TimerCallback(fun _ -> state.WakeDriver()),
+                                                System.Threading.TimerCallback(fun _ ->
+                                                    if tab.VmWakeAt <> Int64.MaxValue then state.WakeDriver()),
                                                 null, System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite)
                                 tab.VmWakeTimer <- Some timer
                                 timer
                         timer.Change(delay, System.Threading.Timeout.Infinite) |> ignore
-                    let ready = owner.TakeWork() || session.HasPendingWork || now >= tab.VmWakeAt
+                    let ready = hasWork || hasPending || now >= tab.VmWakeAt
                     if ready && not tab.VmPumpPending && not owner.IsBusy then
                         tab.VmPumpPending <- true
                         pumpVmTabAsync state tab |> ignore
@@ -1590,11 +1688,14 @@ let private sendVmInputWith (state: BrowserState) (tab: TabState) (input: Browse
             if tab.VmGeneration = generation then
                 let commitView = effectiveView.Value
                 let _, ch, cz, _, _ = commitView
+                let mutable wakeNeeded = false
                 tab.VmWakeAt <- Int64.MaxValue
                 match folded.Value with
                 | Some frame -> commitFoldedVmFrame state tab generation commitView frame
                 | None ->
-                    if result.LayoutDirty || result.PaintDirty then tab.ContentDirty <- true
+                    if result.LayoutDirty || result.PaintDirty then
+                        tab.ContentDirty <- true
+                        wakeNeeded <- true
                     // An input that changed neither layout nor paint (a pointer move over nothing
                     // that reacts) leaves the frame committed just before it current: no operation
                     // but this one started since, at this view.
@@ -1602,16 +1703,26 @@ let private sendVmInputWith (state: BrowserState) (tab: TabState) (input: Browse
                          && tab.VmFrameOps = owner.Started - 1L then
                         tab.VmFrameCurrent <- true
                         tab.VmFrameOps <- owner.Started
-                if isActiveTab state tab then state.HoveredLink.Value <- result.HoveredLink
+                if isActiveTab state tab && state.HoveredLink.Peek() <> result.HoveredLink then
+                    state.HoveredLink.Value <- result.HoveredLink
+                    wakeNeeded <- true
                 result.Clipboard |> Option.iter App.Shell.TextField.clipboardSet
                 result.ScrollY |> Option.iter (fun y ->
                     let maxOffset = max 0.0 (tab.ContentHeight * cz - float ch)
-                    tab.ContentScrollY.Value <- max 0.0 (min maxOffset (y * cz)))
-                result.Navigate |> Option.iter (fun url -> navigateVmRef state tab 0 url)
+                    let nextY = max 0.0 (min maxOffset (y * cz))
+                    if tab.ContentScrollY.Peek() <> nextY then
+                        tab.ContentScrollY.Value <- nextY
+                        wakeNeeded <- true)
+                result.Navigate |> Option.iter (fun url ->
+                    wakeNeeded <- true
+                    navigateVmRef state tab 0 url)
                 if tab.VmGeneration = generation then
-                    vmSession tab |> Option.iter (processVmWindowCommands state tab)
+                    match vmSession tab with
+                    | Some session ->
+                        if processVmWindowCommandsCore state tab session then wakeNeeded <- true
+                    | None -> ()
                 if tab.VmGeneration = generation then onResult result
-                state.WakeDriver()
+                if wakeNeeded then state.WakeDriver()
         let pending =
             match input with
             | Browser.VmWire.PointerMove _ when not state.ControlPointerDispatch ->
@@ -1620,6 +1731,90 @@ let private sendVmInputWith (state: BrowserState) (tab: TabState) (input: Browse
                       HoveredLink = ""; Navigate = None; ScrollY = None; Clipboard = None }
                 owner.EnqueueMotion(run, complete, skipped)
             | _ -> owner.Enqueue(run, complete)
+        task {
+            let! result = pending
+            return result.Handled || result.Navigate.IsSome
+        }
+
+/// Coalescing wrapper for adjacent `Wheel` events at the same CSS content point `(px, py)`.
+/// Deltas `(dxScreen, dyScreen)` are summed in screen pixels before dispatch and completion.
+let private sendVmWheelWith (state: BrowserState) (tab: TabState) (px: float) (py: float)
+                            (dxScreen: float) (dyScreen: float)
+                            (onWheelResult: float -> float -> Browser.VmWire.InputResult -> unit) =
+    match tab.VmDocument with
+    | None -> System.Threading.Tasks.Task.FromResult false
+    | Some owner ->
+        let generation = tab.VmGeneration
+        let zoom = state.ZoomLevel
+        let width = state.Width
+        let height = vmViewportHeight state
+        let view = width, height, zoom, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
+        let frameCurrent = tab.VmFrameCurrent && tab.VmView = Some view && not owner.IsBusy
+        tab.VmFrameCurrent <- false
+        let withFrame = isActiveTab state tab
+        let folded: App.EngineVm.Frame option ref = ref None
+        let effectiveView = ref view
+        let run (effDx: float) (effDy: float) (session: App.EngineDocumentSession.Session) = task {
+            let mutable current = frameCurrent
+            if not current then
+                do! owner.OnDriverAsync(fun () ->
+                    let latest = state.Width, vmViewportHeight state, state.ZoomLevel,
+                                 tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
+                    effectiveView.Value <- latest
+                    current <-
+                        tab.VmGeneration = generation
+                        && tab.VmFrameCurrent
+                        && tab.VmView = Some latest
+                        && tab.VmFrameOps = owner.Started - 1L)
+                if not current && tab.VmGeneration = generation then
+                    do! readyVmView state tab owner generation effectiveView.Value session
+            let ew, eh, ez, scrollX, scrollY = effectiveView.Value
+            let wheelInput = Browser.VmWire.Wheel(px, py, effDx / ez, effDy / ez)
+            if withFrame then
+                let! result, frame =
+                    session.InputFrameAsync(wheelInput, float ew / ez, float eh / ez, ez, scrollX / ez, scrollY / ez)
+                folded.Value <- frame
+                return result
+            else
+                return! session.InputAsync wheelInput
+        }
+        let complete (effDx: float) (effDy: float) (result: Browser.VmWire.InputResult) =
+            if tab.VmGeneration = generation then
+                let commitView = effectiveView.Value
+                let _, ch, cz, _, _ = commitView
+                let mutable wakeNeeded = false
+                tab.VmWakeAt <- Int64.MaxValue
+                match folded.Value with
+                | Some frame -> commitFoldedVmFrame state tab generation commitView frame
+                | None ->
+                    if result.LayoutDirty || result.PaintDirty then
+                        tab.ContentDirty <- true
+                        wakeNeeded <- true
+                    elif result.Navigate.IsNone && tab.VmFrameReady && tab.VmView = Some commitView
+                         && tab.VmFrameOps = owner.Started - 1L then
+                        tab.VmFrameCurrent <- true
+                        tab.VmFrameOps <- owner.Started
+                if isActiveTab state tab && state.HoveredLink.Peek() <> result.HoveredLink then
+                    state.HoveredLink.Value <- result.HoveredLink
+                    wakeNeeded <- true
+                result.Clipboard |> Option.iter App.Shell.TextField.clipboardSet
+                result.ScrollY |> Option.iter (fun y ->
+                    let maxOffset = max 0.0 (tab.ContentHeight * cz - float ch)
+                    let nextY = max 0.0 (min maxOffset (y * cz))
+                    if tab.ContentScrollY.Peek() <> nextY then
+                        tab.ContentScrollY.Value <- nextY
+                        wakeNeeded <- true)
+                result.Navigate |> Option.iter (fun url ->
+                    wakeNeeded <- true
+                    navigateVmRef state tab 0 url)
+                if tab.VmGeneration = generation then
+                    match vmSession tab with
+                    | Some session ->
+                        if processVmWindowCommandsCore state tab session then wakeNeeded <- true
+                    | None -> ()
+                if tab.VmGeneration = generation then onWheelResult effDx effDy result
+                if wakeNeeded then state.WakeDriver()
+        let pending = owner.EnqueueWheel(px, py, dxScreen, dyScreen, run, complete)
         task {
             let! result = pending
             return result.Handled || result.Navigate.IsSome
@@ -2637,6 +2832,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
 
     | MouseMove(x, y) ->
         state.LastMouse <- (x, y)
+        let prevPointerInside = state.VmPointerInside
         match state.Frame with
         | Some frame ->
             let region =
@@ -2645,8 +2841,9 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 else frame.Root
             state.ShellPointer.Move(region, x, y)
         | None -> ()
+        let overContent = inContent x y && not (modalOpen ())
         if tab.VmDocument.IsSome then
-            if inContent x y && not (modalOpen ()) then
+            if overContent then
                 let px, py = vmContentPoint state x y
                 state.VmPointerInside <- true
                 ignore (sendVmInput state tab (Browser.VmWire.PointerMove(px, py)))
@@ -2657,7 +2854,11 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             elif state.VmPointerInside then
                 state.VmPointerInside <- false
                 ignore (sendVmInput state tab Browser.VmWire.PointerLeave)
-        window.RequestRedraw()
+        if tab.VmDocument.IsNone
+           || not overContent
+           || state.VmPointerDown
+           || prevPointerInside <> state.VmPointerInside then
+            window.RequestRedraw()
 
     | MouseLeave ->
         state.ShellPointer.Leave()
@@ -2670,19 +2871,26 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
     | MouseScroll(dx, dy) ->
         let (mx, my) = state.LastMouse
         let dx, dy = dx * 60.0, dy * 60.0
+        let mutable localScroll = false
         let scrollContent () =
             if tab.VmDocument.IsSome && inContent mx my then
                 let px, py = vmContentPoint state mx my
                 let pending =
-                    sendVmInputWith state tab (Browser.VmWire.Wheel(px, py, dx / state.ZoomLevel, dy / state.ZoomLevel)) (fun result ->
+                    sendVmWheelWith state tab px py dx dy (fun effDx effDy result ->
                         if not result.Handled then
-                            if dx <> 0.0 then
+                            let beforeX = tab.ContentScrollX.Peek()
+                            let beforeY = tab.ContentScrollY.Peek()
+                            if effDx <> 0.0 then
                                 let limit = max 0.0 (tab.ContentWidth * state.ZoomLevel - float state.Width)
-                                tab.ContentScrollX.Value <- max 0.0 (min limit (tab.ContentScrollX.Peek() + dx))
-                            scrollBy dy
-                        window.RequestRedraw())
+                                tab.ContentScrollX.Value <- max 0.0 (min limit (beforeX + effDx))
+                            scrollBy effDy
+                            if tab.ContentScrollX.Peek() <> beforeX || tab.ContentScrollY.Peek() <> beforeY then
+                                window.RequestRedraw())
                 state.LastVmInput <- Some (pending :> System.Threading.Tasks.Task)
-            elif tab.VmDocument.IsSome then scrollBy dy
+            elif tab.VmDocument.IsSome then
+                let beforeY = tab.ContentScrollY.Peek()
+                scrollBy dy
+                if tab.ContentScrollY.Peek() <> beforeY then localScroll <- true
         let scrolled =
             match state.Frame, dy with
             | _, 0.0 -> false
@@ -2694,7 +2902,8 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 | None -> false
             | None, _ -> false
         if not scrolled && not (modalOpen ()) then scrollContent ()
-        window.RequestRedraw()
+        if scrolled || localScroll || (not (modalOpen ()) && tab.VmDocument.IsNone) then
+            window.RequestRedraw()
 
     | Close ->
         window.Close()

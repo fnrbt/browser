@@ -1,3 +1,4 @@
+#nowarn "9"
 module App.EngineDocumentSession
 
 open System
@@ -40,6 +41,68 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     let mutable busy = 0
     let mutable lastTiming = P.noTiming
     let mutable lastOps : Browser.DrawOp.DrawOp list = []
+    let mutable dlScratch : byte[] = [||]
+    let materializeOps = Environment.GetEnvironmentVariable "BROWSER_DL_SHM_MATERIALIZE_OPS" = "1"
+    let decodeCmdBufToFrame (scrollX: float) (scrollY: float) (bytes: byte[]) (offset: int) (length: int) : App.EngineVm.Frame =
+        match App.EngineVm.decodeCmdBufFrameSlice scrollX scrollY bytes offset length with
+        | Error why -> invalidOp (sprintf "Invalid DSL1 frame: %s" why)
+        | Ok meta ->
+            let ops =
+                if materializeOps then
+                    if meta.OpsUnchanged then lastOps
+                    else W.decodeDrawOpsFromCmdBuf meta.CmdBuf broker.ResolveImage
+                else []
+            { Ops = ops
+              CmdBuf = Some meta.CmdBuf
+              CmdBufOpCount = meta.CmdBuf.RootOpCount
+              OpsUnchanged = meta.OpsUnchanged
+              ScrollX = meta.ScrollX
+              ScrollY = meta.ScrollY
+              ContentWidth = meta.ContentWidth
+              ContentHeight = meta.ContentHeight
+              Title = meta.Title
+              Background = meta.Background
+              ScrollbarWidth = meta.ScrollbarWidth
+              ScrollbarColor = meta.ScrollbarColor
+              Ready = meta.Ready
+              FiniteAnimationRemainingMs = meta.FiniteAnimationRemainingMs }
+    let decodeShmDescriptor (scrollX: float) (scrollY: float) (arr: byte[]) (off: int) (len: int) : App.EngineVm.Frame =
+        if len <> 21 then invalidOp (sprintf "Invalid DSL1 SHM descriptor length %d" len)
+        let slotIdx = Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(arr.AsSpan(off + 1, 4))
+        let gen = Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(arr.AsSpan(off + 5, 8))
+        let byteLen = Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(arr.AsSpan(off + 13, 4))
+        let _flags = Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(arr.AsSpan(off + 17, 4))
+        let ch =
+            match broker.SharedDisplayList with
+            | Some c -> c
+            | None -> invalidOp "Received DSL1 SHM descriptor without an attached SharedDisplayList channel"
+        ch.PinSlot(slotIdx)
+        let copiedLen =
+            try
+                match ch.TryReadSlot(gen, slotIdx) with
+                | ValueNone -> invalidOp (sprintf "DSL1 SHM slot %d gen %d unavailable" slotIdx gen)
+                | ValueSome slot ->
+                    if slot.ByteLen <> byteLen then
+                        invalidOp (sprintf "DSL1 SHM slot byteLen mismatch: header=%d desc=%d" slot.ByteLen byteLen)
+                    if byteLen > dlScratch.Length then
+                        let nextCap = max byteLen (if dlScratch.Length = 0 then 65536 else dlScratch.Length * 2)
+                        dlScratch <- GC.AllocateUninitializedArray<byte>(nextCap)
+                    if byteLen > 0 then
+                        ReadOnlySpan<byte>(slot.DataPtr.ToPointer(), byteLen).CopyTo(dlScratch.AsSpan(0, byteLen))
+                    byteLen
+            finally
+                ch.UnpinSlot()
+                ch.AckGen(gen)
+        decodeCmdBufToFrame scrollX scrollY dlScratch 0 copiedLen
+    let decodeFrameOrCmdBuf (scrollX: float) (scrollY: float) (arr: byte[]) (off: int) (len: int) : App.EngineVm.Frame =
+        if len <= 0 then invalidOp "Empty frame response"
+        let tag = arr.[off]
+        if tag = 0x44uy then
+            decodeShmDescriptor scrollX scrollY arr off len
+        elif tag = 0x45uy then
+            decodeCmdBufToFrame scrollX scrollY arr (off + 1) (len - 1)
+        else
+            App.EngineVm.decodeFrameSliceWithCache scrollX scrollY lastOps arr off len broker.ResolveImage
     let release () =
         lastOps <- []
         Interlocked.Exchange(&closed, 1) |> ignore
@@ -101,7 +164,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
             w.Byte 2
             for value in [ width; height; scale; scrollX; scrollY ] do W.writeFloat w value)
         return! call request (fun result ->
-            let frame = App.EngineVm.decodeFrameSliceWithCache scrollX scrollY lastOps result.Array result.Offset result.Count broker.ResolveImage
+            let frame = decodeFrameOrCmdBuf scrollX scrollY result.Array result.Offset result.Count
             lastOps <- frame.Ops
             lock gate (fun () -> finiteAnimRemainingMs <- frame.FiniteAnimationRemainingMs)
             frame)
@@ -124,7 +187,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
                     response, frame)
             response,
             frameSeg |> Option.map (fun seg ->
-                let decoded = App.EngineVm.decodeFrameSliceWithCache scrollX scrollY lastOps seg.Array seg.Offset seg.Count broker.ResolveImage
+                let decoded = decodeFrameOrCmdBuf scrollX scrollY seg.Array seg.Offset seg.Count
                 lastOps <- decoded.Ops
                 lock gate (fun () -> finiteAnimRemainingMs <- decoded.FiniteAnimationRemainingMs)
                 decoded))
@@ -135,7 +198,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
             w.Byte 11
             for value in [ width; height; scale; scrollX; scrollY ] do W.writeFloat w value)
         return! call request (fun result ->
-            let frame = App.EngineVm.decodeFrameSliceWithCache scrollX scrollY lastOps result.Array result.Offset result.Count broker.ResolveImage
+            let frame = decodeFrameOrCmdBuf scrollX scrollY result.Array result.Offset result.Count
             lastOps <- frame.Ops
             lock gate (fun () -> finiteAnimRemainingMs <- frame.FiniteAnimationRemainingMs)
             frame)
@@ -225,6 +288,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     member _.FiniteAnimationRemainingMs = lock gate (fun () -> finiteAnimRemainingMs)
     member _.HasPendingWork = lock gate (fun () -> pending) || broker.HasPendingWork
     member _.HasVideoFrame = broker.HasVideoFrame
+    member _.ResolveImage(handle: int) : obj = broker.ResolveImage(handle)
     member _.Stats = lock gate (fun () -> stats)
     member _.ConsoleDiagnostics = lock gate (fun () -> console |> Seq.toList)
     member _.NetworkDiagnostics = lock gate (fun () -> network |> Seq.toList)
