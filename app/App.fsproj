@@ -132,7 +132,7 @@
   <PropertyGroup>
     <AppReadyToRun Condition="'$(AppReadyToRun)' == '' And $([MSBuild]::IsOSPlatform('Linux')) And '$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'X64'">true</AppReadyToRun>
     <AppReadyToRunComposite Condition="'$(AppReadyToRunComposite)' == ''">true</AppReadyToRunComposite>
-    <AppReadyToRunCompositeAssemblies>;App;FSharp.Core;Js;Compiler;Asm;Js.FSharpRuntime;Compiler.FSharp;Compiler.JavaScript;Js.QuoteRuntime;Browser.QuoteRuntime;Engine;Engine.Host;Platform;Rbt.Stdlib;Rbt.Unicode.Core;</AppReadyToRunCompositeAssemblies>
+    <AppReadyToRunCompositeAssemblies>;App;FSharp.Core;Js;Compiler;Asm;Asm.HostJit;Rbt.Compiler.Core;Js.FSharpRuntime;Compiler.FSharp;Compiler.JavaScript;Js.QuoteRuntime;Browser.QuoteRuntime;Engine;Engine.Host;Platform;Rbt.Stdlib;Rbt.Unicode.Core;</AppReadyToRunCompositeAssemblies>
     <AppCrossgen2>$(NuGetPackageRoot)microsoft.netcore.app.crossgen2.linux-x64/$(BundledNETCoreAppPackageVersion)/tools/crossgen2</AppCrossgen2>
     <CopyBuildOutputToOutputDirectory Condition="'$(AppReadyToRun)' == 'true'">false</CopyBuildOutputToOutputDirectory>
   </PropertyGroup>
