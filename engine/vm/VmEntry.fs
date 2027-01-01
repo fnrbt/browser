@@ -919,7 +919,7 @@ module private DocumentRuntime =
             match cachedDefaultFace with
             | Some defFace ->
                 fonts.Matches.Clear()
-                Fonts.deliverCatalog fonts defFace
+                Fonts.deliverCatalogLazy fonts defFace
                 for kv in systemMatchCache do
                     Fonts.deliverMatchChanged fonts kv.Key kv.Value |> ignore
                 let mutable toSeed : ResizeArray<int> = null
@@ -953,7 +953,7 @@ module private DocumentRuntime =
                     let f = fontCatalog ()
                     cachedDefaultFace <- Some f
                     f
-            Fonts.deliverCatalog fonts defFace
+            Fonts.deliverCatalogLazy fonts defFace
         let pending = Fonts.pendingMatches fonts
         if not pending.IsEmpty then
             let missing = ResizeArray<string * string>()
@@ -1070,24 +1070,42 @@ module private DocumentRuntime =
         match lastExtentRoot with
         | Some prev when obj.ReferenceEquals(prev, root) -> lastExtentSize
         | _ ->
-        let rec walk ax ay (box: IncrementalLayout.MLayoutBox) =
-            let x, y = ax + box.x, ay + box.y
-            let own = x + box.width, y + box.height
+        let stBoxes = System.Collections.Generic.Stack<IncrementalLayout.MLayoutBox>(64)
+        let stAx = System.Collections.Generic.Stack<float>(64)
+        let stAy = System.Collections.Generic.Stack<float>(64)
+        stBoxes.Push root
+        stAx.Push 0.0
+        stAy.Push 0.0
+        let mutable maxW = root.x + root.width
+        let mutable maxH = root.y + root.height
+        while stBoxes.Count > 0 do
+            let box = stBoxes.Pop()
+            let ax = stAx.Pop()
+            let ay = stAy.Pop()
+            let x = ax + box.x
+            let y = ay + box.y
+            let ownW = x + box.width
+            let ownH = y + box.height
+            if ownW > maxW then maxW <- ownW
+            if ownH > maxH then maxH <- ownH
             let clips =
-                match box.style.OverflowX, box.style.OverflowY with
-                | Some Style.Hidden, _ | _, Some Style.Hidden
-                | Some Style.Scroll, _ | _, Some Style.Scroll
-                | Some Style.Auto, _ | _, Some Style.Auto
-                | Some Style.Clip, _ | _, Some Style.Clip -> true
-                | _ -> false
-            if clips && box.tag <> "html" && box.tag <> "body" then own
-            else
-                box.children |> List.fold (fun (w, h) child ->
-                    if child.style.Position = Style.Fixed then w, h
-                    else
-                        let cw, ch = walk x y child
-                        max w cw, max h ch) own
-        let res = walk 0.0 0.0 root
+                box.tag <> "html" && box.tag <> "body" &&
+                (match box.style.OverflowX, box.style.OverflowY with
+                 | Some Style.Hidden, _ | _, Some Style.Hidden
+                 | Some Style.Scroll, _ | _, Some Style.Scroll
+                 | Some Style.Auto, _ | _, Some Style.Auto
+                 | Some Style.Clip, _ | _, Some Style.Clip -> true
+                 | _ -> false)
+            if not clips then
+                let mutable cur = box.children
+                while not cur.IsEmpty do
+                    let child = cur.Head
+                    if child.style.Position <> Style.Fixed then
+                        stBoxes.Push child
+                        stAx.Push x
+                        stAy.Push y
+                    cur <- cur.Tail
+        let res = maxW, maxH
         lastExtentRoot <- Some root
         lastExtentSize <- res
         res
@@ -1123,6 +1141,9 @@ module private DocumentRuntime =
         (totalH: float)
         (scrollX: float)
         (scrollY: float) : Map<MutableDom.NodeId, Style.Style> * bool * bool * float * float =
+        match doc.StyleCache with
+        | Some sc when not sc.HasAnyAnimation -> Map.empty, false, false, 0.0, System.Double.NaN
+        | _ ->
         let sheetChanged =
             match lastKeyframesSheet with
             | Some prev -> not (obj.ReferenceEquals(prev, doc.Sheet))
@@ -1292,81 +1313,101 @@ module private DocumentRuntime =
         let mutable needUiMono = false
         let mutable needBold = false
         let mutable needItalic = false
+        let mutable authorSheet = doc.Sheet
+        let mutable skipUa = Cascade.documentUaRuleCount
+        while skipUa > 0 && not authorSheet.IsEmpty do
+            authorSheet <- authorSheet.Tail
+            skipUa <- skipUa - 1
         let stack = System.Collections.Generic.Stack<CssParser.StyleSheetItem list>()
-        stack.Push(doc.Sheet)
+        stack.Push(authorSheet)
         while stack.Count > 0 do
             let items = stack.Pop()
-            for item in items do
+            let mutable itemCur = items
+            while not itemCur.IsEmpty do
+                let item = itemCur.Head
+                itemCur <- itemCur.Tail
                 match item with
                 | CssParser.NormalRule r ->
                     for d in r.Declarations do
-                        let p = d.Property.ToLowerInvariant()
-                        if p = "font-family" || p = "font" then
-                            let mutable valCur = d.Value
-                            let mutable unwrap = true
-                            while unwrap do
+                        let prop = d.Property
+                        let plen = prop.Length
+                        if (plen = 4 || plen = 10 || plen = 11) && (prop.[0] = 'f' || prop.[0] = 'F') then
+                            let p = prop.ToLowerInvariant()
+                            if (p = "font-family" && not (needSerif && needMono && needUiSans && needUiMono))
+                               || (p = "font" && not (needSerif && needMono && needUiSans && needUiMono && needBold && needItalic)) then
+                                let mutable valCur = d.Value
+                                let mutable unwrap = true
+                                while unwrap do
+                                    match valCur with
+                                    | CssParser.WithUrlBase (_, inner) -> valCur <- inner
+                                    | _ -> unwrap <- false
                                 match valCur with
-                                | CssParser.WithUrlBase (_, inner) -> valCur <- inner
-                                | _ -> unwrap <- false
-                            match valCur with
-                            | CssParser.Keyword kw ->
-                                let lo = kw.ToLowerInvariant()
-                                if lo.Contains("ui-sans-serif") then needUiSans <- true
-                                if lo.Contains("ui-monospace") then needUiMono <- true
-                                if lo.Contains("monospace") then needMono <- true
-                                if lo.Contains("serif") then
-                                    let mutable idx = lo.IndexOf("serif")
-                                    while idx >= 0 do
-                                        if idx < 5 || lo.Substring(idx - 5, 5) <> "sans-" then needSerif <- true
-                                        idx <- lo.IndexOf("serif", idx + 5)
-                                if p = "font" then
-                                    if lo.Contains("bold") || lo.Contains("600") || lo.Contains("700") || lo.Contains("800") || lo.Contains("900") then needBold <- true
-                                    if lo.Contains("italic") || lo.Contains("oblique") then needItalic <- true
-                            | CssParser.Unresolved cvs ->
-                                for cv in cvs do
-                                    let s =
-                                        match cv with
-                                        | CssParser.CvIdent name -> name
-                                        | CssParser.CvString name -> name
-                                        | _ -> null
-                                    if not (isNull s) && s.Length > 0 then
-                                        let lo = s.ToLowerInvariant()
-                                        if lo.Contains("ui-sans-serif") then needUiSans <- true
-                                        if lo.Contains("ui-monospace") then needUiMono <- true
-                                        if lo.Contains("monospace") then needMono <- true
-                                        if lo.Contains("serif") then
-                                            let mutable idx = lo.IndexOf("serif")
-                                            while idx >= 0 do
-                                                if idx < 5 || lo.Substring(idx - 5, 5) <> "sans-" then needSerif <- true
-                                                idx <- lo.IndexOf("serif", idx + 5)
-                            | _ -> ()
-                        elif p = "font-weight" then
-                            match d.Value with
-                            | CssParser.Keyword kw ->
-                                let lo = kw.ToLowerInvariant()
-                                if lo = "bold" || lo = "bolder" || lo = "600" || lo = "700" || lo = "800" || lo = "900" then needBold <- true
-                            | _ -> ()
-                        elif p = "font-style" then
-                            match d.Value with
-                            | CssParser.Keyword kw ->
-                                let lo = kw.ToLowerInvariant()
-                                if lo.Contains("italic") || lo.Contains("oblique") then needItalic <- true
-                            | _ -> ()
+                                | CssParser.Keyword kw ->
+                                    let lo = kw.ToLowerInvariant()
+                                    if lo.Contains("ui-sans-serif") then needUiSans <- true
+                                    if lo.Contains("ui-monospace") then needUiMono <- true
+                                    if lo.Contains("monospace") then needMono <- true
+                                    if lo.Contains("serif") then
+                                        let mutable idx = lo.IndexOf("serif")
+                                        while idx >= 0 do
+                                            if idx < 5 || lo.Substring(idx - 5, 5) <> "sans-" then needSerif <- true
+                                            idx <- lo.IndexOf("serif", idx + 5)
+                                    if p = "font" then
+                                        if lo.Contains("bold") || lo.Contains("600") || lo.Contains("700") || lo.Contains("800") || lo.Contains("900") then
+                                            needBold <- true
+                                        if lo.Contains("italic") || lo.Contains("oblique") then
+                                            needItalic <- true
+                                | CssParser.Unresolved cvs ->
+                                    for cv in cvs do
+                                        let s =
+                                            match cv with
+                                            | CssParser.CvIdent name -> name
+                                            | CssParser.CvString name -> name
+                                            | _ -> null
+                                        if not (isNull s) && s.Length > 0 then
+                                            let lo = s.ToLowerInvariant()
+                                            if lo.Contains("ui-sans-serif") then needUiSans <- true
+                                            if lo.Contains("ui-monospace") then needUiMono <- true
+                                            if lo.Contains("monospace") then needMono <- true
+                                            if lo.Contains("serif") then
+                                                let mutable idx = lo.IndexOf("serif")
+                                                while idx >= 0 do
+                                                    if idx < 5 || lo.Substring(idx - 5, 5) <> "sans-" then needSerif <- true
+                                                    idx <- lo.IndexOf("serif", idx + 5)
+                                | _ -> ()
+                            elif p = "font-weight" && not needBold then
+                                match d.Value with
+                                | CssParser.Keyword kw ->
+                                    let lo = kw.ToLowerInvariant()
+                                    if lo = "bold" || lo = "bolder" || lo = "600" || lo = "700" || lo = "800" || lo = "900" then
+                                        needBold <- true
+                                | _ -> ()
+                            elif p = "font-style" && not needItalic then
+                                match d.Value with
+                                | CssParser.Keyword kw ->
+                                    let lo = kw.ToLowerInvariant()
+                                    if lo.Contains("italic") || lo.Contains("oblique") then
+                                        needItalic <- true
+                                | _ -> ()
                 | CssParser.MediaRule m -> stack.Push(m.Items)
                 | CssParser.SupportsRule s -> stack.Push(s.Items)
                 | CssParser.LayerRule l -> stack.Push(l.Items)
                 | CssParser.ContainerRule c -> stack.Push(c.Items)
                 | CssParser.ScopeRule s -> stack.Push(s.Items)
                 | _ -> ()
-        for KeyValue(_, node) in doc.Nodes do
-            match node.kind with
-            | MutableDom.ElementNode (tag, _, _, _) ->
-                match tag with
-                | "b" | "strong" | "th" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" -> needBold <- true
-                | "i" | "em" | "cite" | "var" -> needItalic <- true
-                | "code" | "pre" | "kbd" | "samp" | "tt" -> needMono <- true
-                | _ -> ()
-            | _ -> ()
+            if needSerif && needMono && needUiSans && needUiMono && needBold && needItalic then
+                stack.Clear()
+        if not (needBold && needItalic && needMono) then
+            for KeyValue(_, node) in doc.Nodes do
+                if not (needBold && needItalic && needMono) then
+                    match node.kind with
+                    | MutableDom.ElementNode (tag, _, _, _) ->
+                        match tag with
+                        | "b" | "strong" | "th" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" -> needBold <- true
+                        | "i" | "em" | "cite" | "var" -> needItalic <- true
+                        | "code" | "pre" | "kbd" | "samp" | "tt" -> needMono <- true
+                        | _ -> ()
+                    | _ -> ()
         // Always keep sans-serif 400 + 700 when nextId > 2048.
         Fonts.resolvedFace [ "DejaVu Sans"; "sans-serif" ] 400 false |> ignore
         Fonts.resolvedFace [ "sans-serif" ] 700 false |> ignore
@@ -1506,7 +1547,10 @@ module private DocumentRuntime =
                          && prev.BandIdx = bandIdx ->
                     prev.TotalW, prev.TotalH
                 | _ ->
-                    let w, h = extent root
+                    let w, h =
+                        match doc.LastContentExtent with
+                        | Some (cachedRoot, cw, ch) when obj.ReferenceEquals(cachedRoot, root) -> cw, ch
+                        | _ -> extent root
                     max width w, max height h
             let animOverrides, hasTimeAnim, hasScrollAnim, cssAnimRemainingMs, animNow =
                 buildCssAnimationOverrides doc root width height totalW totalH scrollX scrollY

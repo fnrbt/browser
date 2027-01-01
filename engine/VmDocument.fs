@@ -159,6 +159,7 @@ type Document = {
     mutable ScrollbarProbe: ScrollbarProbeState option
     mutable LastScrollbarWidth: float
     mutable LastScrollbarBottom: float
+    mutable LastContentExtent: (IncrementalLayout.MLayoutBox * float * float) option
     /// Non-None only after a paint-only layout patch succeeded and all changed boxes
     /// are safe for 2D partial repaint: (prevRoot, newRoot, docSpaceDirtyRect).
     mutable LastPaintOnlyPatch: (IncrementalLayout.MLayoutBox * IncrementalLayout.MLayoutBox * DamageTracker.Rect) option
@@ -251,8 +252,10 @@ let private clearLayoutCache (doc: Document) =
     doc.FlexMeasurements.Clear()
     doc.FlexFinalMemo.Clear()
     doc.ScrollbarProbe <- None
+    doc.LastContentExtent <- None
     doc.LastPaintOnlyPatch <- None
     doc.SelectiveImageUnsafe <- false
+    doc.DocumentNode.hooks.trackSplices <- false
 
 let private evictNode (doc: Document) id =
     let published = doc.Cache
@@ -770,9 +773,15 @@ let rec private evictSubtree (doc: Document) (node: DomNode) =
 let private childrenChanged (doc: Document) (parent: DomNode) added removed =
     let inNodes = doc.Nodes.ContainsKey parent.id
     let isConnected = inNodes || connected doc parent
-    invalidateLayout doc parent
     if isConnected then
-        doc.CacheStyleSnapshot <- None
+        if doc.Layout.IsSome || doc.Cache.Entries.Count > 0 then
+            doc.InvalidationVersion <- doc.InvalidationVersion + 1
+            if doc.LastStyleRead.IsSome then doc.LastStyleRead <- None
+            if doc.Layout.IsSome then doc.Layout <- None
+            if doc.CacheStyleSnapshot.IsSome then doc.CacheStyleSnapshot <- None
+        else
+            doc.InvalidationVersion <- doc.InvalidationVersion + 1
+            if doc.LastStyleRead.IsSome then doc.LastStyleRead <- None
         if doc.TraceLayout.IsSome then
             doc.LastLayoutChange <- string parent.id + ":children"
             if doc.LayoutPass > 0 then
@@ -1038,7 +1047,8 @@ let private refreshResourcesCore (doc: Document) =
         let newSheet = prependUserAgentSheet sheet
         doc.Sheet <- newSheet
         doc.StyleEntries <- newEntries
-        doc.PointerStateDependencies <- Cascade.pointerStateDependencies doc.Sheet
+        doc.PointerStateDependencies <-
+            Cascade.mergePointerStateDeps Cascade.userAgentPointerStateDeps (Cascade.pointerStateDependencies sheet)
         doc.PendingFonts <- false
         registerFonts doc doc.Sheet
         doc.OnFontSync |> Option.iter (fun sync -> sync ())
@@ -1429,6 +1439,7 @@ let create (host: Host) url html : Result<Document, string> =
         ScrollbarProbe = None
         LastScrollbarWidth = 0.0
         LastScrollbarBottom = 0.0
+        LastContentExtent = None
         LastPaintOnlyPatch = None
         LastStyleRead = None
         Layout = None; PrevLayout = None; InvalidationVersion = 0; FontVersion = 0; ViewWidth = 0.0; ViewHeight = 0.0; ScrollX = 0.0; ScrollY = 0.0
@@ -2079,7 +2090,9 @@ let private computeLayoutDamagePatch (doc: Document) (viewW: float) (viewH: floa
                 let oby = oay + oldBox.y
                 let nbx = nax + newBox.x
                 let nby = nay + newBox.y
-                let styleChanged = not (obj.ReferenceEquals(oldBox.style, newBox.style))
+                let styleChanged =
+                    not (obj.ReferenceEquals(oldBox.style, newBox.style))
+                    && oldBox.style <> newBox.style
                 if styleChanged && (hasStackingChange oldBox.style newBox.style
                                     || hasHtmlBodyBgChange oldBox.tag oldBox.style newBox.style
                                     || hasHtmlBodyBgChange newBox.tag oldBox.style newBox.style) then
@@ -2097,29 +2110,37 @@ let private computeLayoutDamagePatch (doc: Document) (viewW: float) (viewH: floa
                     if styleChanged || oldBox.text <> newBox.text then
                         unionBoxPaint obx oby oldBox oldBox.style
                         unionBoxPaint nbx nby newBox newBox.style
-                    let mutable os = oldBox.children
-                    let mutable ns = newBox.children
-                    let mutable matched = true
-                    while ok && matched && not os.IsEmpty && not ns.IsEmpty do
-                        walk obx oby nbx nby os.Head ns.Head
-                        os <- os.Tail
-                        ns <- ns.Tail
-                    while ok && not os.IsEmpty do
-                        matched <- false
-                        let c = os.Head
-                        unionSubtree (obx + c.x) (oby + c.y) c
-                        os <- os.Tail
-                    while ok && not ns.IsEmpty do
-                        matched <- false
-                        let c = ns.Head
-                        unionSubtree (nbx + c.x) (nby + c.y) c
-                        ns <- ns.Tail
+                    if not (obj.ReferenceEquals(oldBox.children, newBox.children)) then
+                        let mutable os = oldBox.children
+                        let mutable ns = newBox.children
+                        let mutable matched = true
+                        while ok && matched && not os.IsEmpty && not ns.IsEmpty do
+                            walk obx oby nbx nby os.Head ns.Head
+                            os <- os.Tail
+                            ns <- ns.Tail
+                        while ok && not os.IsEmpty do
+                            matched <- false
+                            let c = os.Head
+                            unionSubtree (obx + c.x) (oby + c.y) c
+                            os <- os.Tail
+                        while ok && not ns.IsEmpty do
+                            matched <- false
+                            let c = ns.Head
+                            unionSubtree (nbx + c.x) (nby + c.y) c
+                            ns <- ns.Tail
     walk 0.0 0.0 0.0 0.0 prevRoot newRoot
     let inline isFinite (x: float) = not (System.Double.IsNaN x || System.Double.IsInfinity x)
+    let clipX0 = max doc.ScrollX minX
+    let clipY0 = max doc.ScrollY minY
+    let clipX1 = min (doc.ScrollX + viewW) maxX
+    let clipY1 = min (doc.ScrollY + viewH) maxY
+    let clipArea =
+        if clipX1 > clipX0 && clipY1 > clipY0 then (clipX1 - clipX0) * (clipY1 - clipY0)
+        else 0.0
     if ok && hasRect && maxX > minX && maxY > minY
        && isFinite minX && isFinite minY
        && isFinite maxX && isFinite maxY
-       && (maxX - minX) * (maxY - minY) <= 0.5 * viewW * viewH then
+       && clipArea <= 0.5 * viewW * viewH then
         Some (prevRoot, newRoot, { x = minX; y = minY; width = maxX - minX; height = maxY - minY })
     else None
 
@@ -2455,24 +2476,70 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
         let checkScrollbarState (rootBox: IncrementalLayout.MLayoutBox) =
             let html =
                 if rootBox.tag = "html" then rootBox
-                else rootBox.children |> List.tryFind (fun child -> child.tag = "html") |> Option.defaultValue rootBox
-            let rec bottom ay (box: IncrementalLayout.MLayoutBox) =
+                else
+                    let mutable found = rootBox
+                    let mutable cur = rootBox.children
+                    while obj.ReferenceEquals(found, rootBox) && not cur.IsEmpty do
+                        if cur.Head.tag = "html" then found <- cur.Head
+                        cur <- cur.Tail
+                    found
+            let stBoxes = ResizeArray<IncrementalLayout.MLayoutBox>(64)
+            let stAx = ResizeArray<float>(64)
+            let stAy = ResizeArray<float>(64)
+            let stExt = ResizeArray<bool>(64)
+            stBoxes.Add rootBox
+            stAx.Add 0.0
+            stAy.Add 0.0
+            stExt.Add true
+            let mutable maxBottom = rootBox.y + rootBox.height
+            let mutable maxExtW = rootBox.x + rootBox.width
+            let mutable maxExtH = maxBottom
+            while stBoxes.Count > 0 do
+                let idx = stBoxes.Count - 1
+                let box = stBoxes.[idx]
+                let ax = stAx.[idx]
+                let ay = stAy.[idx]
+                let countExt = stExt.[idx]
+                stBoxes.RemoveAt idx
+                stAx.RemoveAt idx
+                stAy.RemoveAt idx
+                stExt.RemoveAt idx
+                let x = ax + box.x
                 let y = ay + box.y
-                let own = y + box.height
-                let clipped =
-                    box.tag <> "html" && box.tag <> "body" &&
+                let ownW = x + box.width
+                let ownH = y + box.height
+                if ownH > maxBottom then maxBottom <- ownH
+                if countExt then
+                    if ownW > maxExtW then maxExtW <- ownW
+                    if ownH > maxExtH then maxExtH <- ownH
+                let isHtmlOrBody = box.tag = "html" || box.tag = "body"
+                let clipsY =
+                    not isHtmlOrBody &&
                     (match box.style.OverflowY with
                      | Some Style.Hidden | Some Style.Scroll | Some Style.Auto | Some Style.Clip -> true
                      | _ -> false)
-                if clipped then own
-                else box.children |> List.fold (fun acc child ->
-                    if child.style.Position = Style.Fixed then acc else max acc (bottom y child)) own
+                if not clipsY then
+                    let clipsX =
+                        not isHtmlOrBody &&
+                        (match box.style.OverflowX with
+                         | Some Style.Hidden | Some Style.Scroll | Some Style.Auto | Some Style.Clip -> true
+                         | _ -> false)
+                    let childExt = countExt && not clipsX
+                    let mutable cur = box.children
+                    while not cur.IsEmpty do
+                        let child = cur.Head
+                        if child.style.Position <> Style.Fixed then
+                            stBoxes.Add child
+                            stAx.Add x
+                            stAy.Add y
+                            stExt.Add childExt
+                        cur <- cur.Tail
             let rootCanScroll =
                 match html.style.OverflowY with
                 | Some Style.Hidden | Some Style.Clip -> false
                 | _ -> true
             let stable = match html.style.ScrollbarGutter with Some (Style.ScrollbarGutterStable _) -> true | _ -> false
-            html, rootCanScroll, stable, bottom 0.0 rootBox
+            html, rootCanScroll, stable, maxBottom, maxExtW, maxExtH
         let noteUnsafe () =
             if not doc.SelectiveImageUnsafe && IncrementalLayout.selectiveImageUnsafeThisLayout () then
                 match doc.TraceLayout with
@@ -2486,37 +2553,67 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
                 match pairedState with
                 | Some state when state.ScrollbarWidth > 0.0 && width > state.ScrollbarWidth
                                   && state.LastBottom > height * 1.15 ->
-                    Some (state.ScrollbarWidth, true)
+                    Some (state.ScrollbarWidth, true, false)
                 | None when doc.LastScrollbarWidth > 0.0 && width > doc.LastScrollbarWidth
                             && doc.LastScrollbarBottom > height * 1.15 ->
-                    Some (doc.LastScrollbarWidth, false)
+                    Some (doc.LastScrollbarWidth, false, false)
+                | None when doc.Cache.Entries.Count = 0 && not doc.OverlayScrollbars
+                            && doc.Factory.nextId > 512 ->
+                    match IncrementalLayout.rootScrollbarHint doc.StyleCache doc.Root doc.Sheet ctx width with
+                    | ValueSome sw when sw > 0.0 && width > sw -> Some (sw, false, true)
+                    | _ -> None
                 | _ -> None
             else None
         let steadyNarrow =
             match hintScrollbar with
-            | Some (hintSw, isPaired) ->
+            | Some (hintSw, isPaired, isColdSpeculative) ->
                 let narrowPass = if isPaired then IncrementalLayout.ScrollbarProbe else IncrementalLayout.Standalone
-                let (narrowBox, narrowCache, _, _), narrowContents =
+                let (narrowBox0, narrowCache0, _, _), narrowContents0 =
                     runLayout None narrowPass (width - hintSw) doc.Cache doc.CacheContents
                 noteUnsafe ()
-                let narrowHtml, rootCanScroll, stable, narrowBottom = checkScrollbarState narrowBox
-                if rootCanScroll && not stable && narrowHtml.style.ScrollbarWidth = hintSw
-                   && narrowBottom > height * 1.15 then
-                    if isPaired then IncrementalLayout.finishViewportLayout doc.Root
-                    doc.ScrollbarProbe <- Some {
-                        Published = narrowCache
-                        PublishedVersion = narrowCache.Version
-                        ProbeCache = IncrementalLayout.emptyLayoutCache ()
-                        ProbeContents = Map.empty
-                        ScrollbarWidth = hintSw
-                        LastBottom = narrowBottom
-                    }
-                    doc.LastScrollbarWidth <- hintSw
-                    doc.LastScrollbarBottom <- narrowBottom
-                    Some (narrowBox, narrowCache, narrowContents)
-                else
-                    attemptedNarrow <- Some (narrowBox, narrowCache, narrowContents, hintSw, narrowBottom)
+                let mutable narrowBox = narrowBox0
+                let mutable narrowCache = narrowCache0
+                let mutable narrowContents = narrowContents0
+                let mutable abortCold = false
+                if isColdSpeculative then
+                    let changed =
+                        match settleFonts with
+                        | Some settle when Fonts.hasPending doc.Fonts -> settle doc
+                        | _ -> false
+                    if changed then
+                        let _, _, _, probeBottom, _, _ = checkScrollbarState narrowBox
+                        if probeBottom > height * 2.0 then
+                            let (nb2, nc2, _, _), ncont2 =
+                                runLayout None narrowPass (width - hintSw) doc.Cache doc.CacheContents
+                            noteUnsafe ()
+                            narrowBox <- nb2
+                            narrowCache <- nc2
+                            narrowContents <- ncont2
+                        else
+                            abortCold <- true
+                if abortCold then
                     None
+                else
+                    let threshold = if isColdSpeculative then height * 2.0 else height * 1.15
+                    let narrowHtml, rootCanScroll, stable, narrowBottom, narrowExtW, narrowExtH = checkScrollbarState narrowBox
+                    if rootCanScroll && not stable && narrowHtml.style.ScrollbarWidth = hintSw
+                       && narrowBottom > threshold then
+                        if isPaired then IncrementalLayout.finishViewportLayout doc.Root
+                        doc.ScrollbarProbe <- Some {
+                            Published = narrowCache
+                            PublishedVersion = narrowCache.Version
+                            ProbeCache = IncrementalLayout.emptyLayoutCache ()
+                            ProbeContents = Map.empty
+                            ScrollbarWidth = hintSw
+                            LastBottom = narrowBottom
+                        }
+                        doc.LastScrollbarWidth <- hintSw
+                        doc.LastScrollbarBottom <- narrowBottom
+                        doc.LastContentExtent <- Some (narrowBox, narrowExtW, narrowExtH)
+                        Some (narrowBox, narrowCache, narrowContents)
+                    else
+                        attemptedNarrow <- Some (narrowBox, narrowCache, narrowContents, hintSw, narrowBottom, narrowExtW, narrowExtH)
+                        None
             | None -> None
         let rec chooseViewport () =
             match steadyNarrow with
@@ -2528,7 +2625,7 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
                     | _ -> probeCache, probeContents, paired
                 let fallbackProbeCache =
                     match attemptedNarrow with
-                    | Some (_, nc, _, _, _) when obj.ReferenceEquals(fallbackProbeCache, nc) ->
+                    | Some (_, nc, _, _, _, _, _) when obj.ReferenceEquals(fallbackProbeCache, nc) ->
                         IncrementalLayout.cloneLayoutCache fallbackProbeCache
                     | _ -> fallbackProbeCache
                 let probePass =
@@ -2537,11 +2634,11 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
                     else IncrementalLayout.Standalone
                 let (first, firstCache, _, _), firstContents = runLayout None probePass width fallbackProbeCache fallbackProbeContents
                 noteUnsafe ()
-                let html, rootCanScroll, stable, firstBottom = checkScrollbarState first
+                let html, rootCanScroll, stable, firstBottom, firstExtW, firstExtH = checkScrollbarState first
                 if not doc.OverlayScrollbars && rootCanScroll && not stable && html.style.ScrollbarWidth > 0.0 &&
                    width > html.style.ScrollbarWidth && firstBottom > height then
                     match doc.CaptureScrollbar, attemptedNarrow with
-                    | None, Some (nb, nc, ncontents, sw, nbottom) when sw = html.style.ScrollbarWidth ->
+                    | None, Some (nb, nc, ncontents, sw, nbottom, nExtW, nExtH) when sw = html.style.ScrollbarWidth ->
                         let probeForStore =
                             if obj.ReferenceEquals(firstCache, nc) then IncrementalLayout.cloneLayoutCache firstCache
                             else firstCache
@@ -2555,6 +2652,7 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
                         }
                         doc.LastScrollbarWidth <- sw
                         doc.LastScrollbarBottom <- nbottom
+                        doc.LastContentExtent <- Some (nb, nExtW, nExtH)
                         nb, nc, ncontents
                     | _ ->
                         // A cold width probe has discovered the system fonts. Settle them
@@ -2579,12 +2677,12 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
                             doc.CaptureScrollbar <- None
                             capture first b counts
                         | _ -> ()
-                        let narrowHtml, canScroll, isStable, narrowBottom = checkScrollbarState b
+                        let narrowHtml, canScroll, isStable, narrowBottom, narrowExtW, narrowExtH = checkScrollbarState b
                         if changed && (not canScroll || isStable || narrowHtml.style.ScrollbarWidth <> html.style.ScrollbarWidth
                                        || narrowBottom <= height * 1.15) then
                             // Just as for a prior frame's hint, recheck marginal overflow
                             // at full width and reuse this pass if a scrollbar still fits.
-                            attemptedNarrow <- Some (b, c, contents, html.style.ScrollbarWidth, narrowBottom)
+                            attemptedNarrow <- Some (b, c, contents, html.style.ScrollbarWidth, narrowBottom, narrowExtW, narrowExtH)
                             chooseViewport ()
                         else
                             doc.ScrollbarProbe <- Some {
@@ -2597,11 +2695,13 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
                             }
                             doc.LastScrollbarWidth <- html.style.ScrollbarWidth
                             doc.LastScrollbarBottom <- narrowBottom
+                            doc.LastContentExtent <- Some (b, narrowExtW, narrowExtH)
                             b, c, contents
                 else
                     if fallbackPaired && attemptedNarrow.IsNone then IncrementalLayout.finishViewportLayout doc.Root
                     doc.LastScrollbarWidth <- 0.0
                     doc.LastScrollbarBottom <- firstBottom
+                    doc.LastContentExtent <- Some (first, firstExtW, firstExtH)
                     first, firstCache, firstContents
         let box, cache, contents = chooseViewport ()
         noteUnsafe ()

@@ -741,6 +741,86 @@ let private readGlyphData reader =
     let italic = readBool reader
     ids, positions, face, size, weight, italic
 
+let private writeGlyphDataSharedY (writer: Writer) (ids: uint16[]) (positions: (float * float)[]) (y0: float) (face: int) size weight italic =
+    let idCount = ids.Length
+    let idBytes = idCount * 2
+    if 4 + idBytes > writer.Limit - writer.Written then failwith "Wire payload exceeds limit"
+    writeInt writer idCount
+    let mutable idx = 0
+    while idx < idCount do
+        let buf = writer.Buffer
+        let cursor = writer.Cursor
+        let batch = min (idCount - idx) ((buf.Length - cursor) / 2)
+        if batch = 0 then
+            let g = int ids.[idx]
+            writer.Byte (g &&& 255)
+            writer.Byte (g >>> 8)
+            idx <- idx + 1
+        else
+            let mutable off = cursor
+            let stop = idx + batch
+            while idx < stop do
+                let g = int ids.[idx]
+                buf.[off] <- byte (g &&& 255)
+                buf.[off + 1] <- byte ((g >>> 8) &&& 255)
+                off <- off + 2
+                idx <- idx + 1
+            writer.Cursor <- off
+            writer.Written <- writer.Written + batch * 2
+    let posCount = positions.Length
+    let posBytes = posCount * 8
+    if 12 + posBytes > writer.Limit - writer.Written then failwith "Wire payload exceeds limit"
+    writeInt writer posCount
+    writeFloat writer y0
+    let mutable pi = 0
+    while pi < posCount do
+        let buf = writer.Buffer
+        let cursor = writer.Cursor
+        let batch = min (posCount - pi) ((buf.Length - cursor) / 8)
+        if batch = 0 then
+            let (px, _) = positions.[pi]
+            writeFloat writer px
+            pi <- pi + 1
+        else
+            let mutable off = cursor
+            let stop = pi + batch
+            while pi < stop do
+                let (px, _) = positions.[pi]
+                let bx = System.BitConverter.DoubleToInt64Bits px
+                buf.[off] <- byte (bx &&& 255L)
+                buf.[off + 1] <- byte ((bx >>> 8) &&& 255L)
+                buf.[off + 2] <- byte ((bx >>> 16) &&& 255L)
+                buf.[off + 3] <- byte ((bx >>> 24) &&& 255L)
+                buf.[off + 4] <- byte ((bx >>> 32) &&& 255L)
+                buf.[off + 5] <- byte ((bx >>> 40) &&& 255L)
+                buf.[off + 6] <- byte ((bx >>> 48) &&& 255L)
+                buf.[off + 7] <- byte ((bx >>> 56) &&& 255L)
+                off <- off + 8
+                pi <- pi + 1
+            writer.Cursor <- off
+            writer.Written <- writer.Written + batch * 8
+    writeInt writer face
+    writeFloat writer size
+    writeInt writer weight
+    writeBool writer italic
+
+let private readGlyphDataSharedY reader =
+    let ids: uint16[] = Array.zeroCreate (length reader 2)
+    for i in 0 .. ids.Length - 1 do
+        let lo = byteFrom reader
+        let hi = byteFrom reader
+        ids.[i] <- uint16 (lo ||| (hi <<< 8))
+    let posCount = length reader 8
+    if posCount = 0 then failwith "Invalid shared-Y glyph count"
+    let y0 = readFloat reader
+    let positions: (float * float)[] = Array.zeroCreate posCount
+    for i in 0 .. posCount - 1 do positions.[i] <- (readFloat reader, y0)
+    let face = readInt reader
+    let size = readFloat reader
+    let weight = readInt reader
+    let italic = readBool reader
+    ids, positions, face, size, weight, italic
+
 let inline private putFloatBuf (buf: byte[]) (off: int) (value: float) =
     let bits = System.BitConverter.DoubleToInt64Bits value
     buf.[off] <- byte (bits &&& 255L)
@@ -886,7 +966,24 @@ let rec private writeOp (writer: Writer) imageHandle op =
     | StrokePath path -> writer.Byte 34; writeString writer path
     | FillText(text, x, y) -> writer.Byte 35; writeString writer text; writeFloat writer x; writeFloat writer y
     | DrawGlyphs(ids, positions, face, size, weight, italic, fallback) ->
-        writer.Byte 36; writeGlyphData writer ids positions face size weight italic; writeString writer fallback
+        let posLen = positions.Length
+        let mutable sharedY = posLen > 0
+        let mutable y0 = 0.0
+        if sharedY then
+            y0 <- snd positions.[0]
+            if y0 <> y0 then sharedY <- false
+            else
+                let y0Bits = System.BitConverter.DoubleToInt64Bits y0
+                let mutable i = 1
+                while sharedY && i < posLen do
+                    let py = snd positions.[i]
+                    if py <> y0 || System.BitConverter.DoubleToInt64Bits py <> y0Bits then
+                        sharedY <- false
+                    i <- i + 1
+        if sharedY then
+            writer.Byte 59; writeGlyphDataSharedY writer ids positions y0 face size weight italic; writeString writer fallback
+        else
+            writer.Byte 36; writeGlyphData writer ids positions face size weight italic; writeString writer fallback
     | SetFont(families, size, weight, italic) ->
         writer.Byte 37; writeFamilies writer families; writeFloat writer size; writeInt writer weight; writeBool writer italic
     | DrawImage(x, y, w, h, bitmap) ->
@@ -1027,6 +1124,9 @@ let rec private readOp reader resolveImage depth =
     | 35 -> FillText(readString reader, readFloat reader, readFloat reader)
     | 36 ->
         let ids, positions, face, size, weight, italic = readGlyphData reader
+        DrawGlyphs(ids, positions, face, size, weight, italic, readString reader)
+    | 59 ->
+        let ids, positions, face, size, weight, italic = readGlyphDataSharedY reader
         DrawGlyphs(ids, positions, face, size, weight, italic, readString reader)
     | 37 -> SetFont(readFamilies reader, readFloat reader, readInt reader, readBool reader)
     | 38 -> DrawImage(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readImage reader resolveImage)
@@ -1289,10 +1389,19 @@ let private addCmdBufGlyphs (b: CmdBufBuilder) (ids: uint16[]) (positions: (floa
         p <- p + 1
     let mutable j = 0
     let mutable pp = off + posStart
+    let mutable lastPy = System.Double.NaN
+    let mutable lastPyBits = 0L
     while j < count do
         let (px, py) = positions.[j]
         putF64At data pp px
-        putF64At data (pp + 8) py
+        if py <> 0.0 && py = lastPy then
+            putI64At data (pp + 8) lastPyBits
+        else
+            let by = System.BitConverter.DoubleToInt64Bits py
+            if py <> 0.0 then
+                lastPy <- py
+                lastPyBits <- by
+            putI64At data (pp + 8) by
         pp <- pp + 16
         j <- j + 1
     b.Glyph.Len <- off + totalBytes
@@ -1916,16 +2025,20 @@ let writeCmdBufSlotToWriter (writer: Writer) (b: CmdBufBuilder) (meta: CmdBufSlo
     putI32At hdr 0x78 auxOff; putI32At hdr 0x7C auxLen
     let padZeros = [| 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |]
     let emitPad n = if n > 0 then writeBytes writer padZeros 0 n
-    writeBytes writer hdr 0 CmdBufHeaderBytes
-    if cmdLen > 0 then writeBytes writer b.Cmd.Data 0 cmdLen
+    let emitSection (data: byte[]) (len: int) =
+        if len > 0 then
+            if len = data.Length then writeBytesDirect writer data
+            else writeBytes writer data 0 len
+    writeBytesDirect writer hdr
+    emitSection b.Cmd.Data cmdLen
     emitPad (strOff - (cmdOff + cmdLen))
-    if strLen > 0 then writeBytes writer b.Str.Data 0 strLen
+    emitSection b.Str.Data strLen
     emitPad (pathOff - (strOff + strLen))
-    if pathLen > 0 then writeBytes writer b.Path.Data 0 pathLen
+    emitSection b.Path.Data pathLen
     emitPad (glyphOff - (pathOff + pathLen))
-    if glyphLen > 0 then writeBytes writer b.Glyph.Data 0 glyphLen
+    emitSection b.Glyph.Data glyphLen
     emitPad (auxOff - (glyphOff + glyphLen))
-    if auxLen > 0 then writeBytes writer b.Aux.Data 0 auxLen
+    emitSection b.Aux.Data auxLen
     emitPad (total - (auxOff + auxLen))
 
 #if !RBT
@@ -2160,6 +2273,43 @@ let private readGlyphDataFromSlice (r: byref<SliceReader>) =
     let italic = r.ReadBool()
     ids, positions, face, size, weight, italic
 
+let private readGlyphDataSharedYFromSlice (r: byref<SliceReader>) =
+    let idCount = r.ReadLength 2
+    let ids: uint16[] =
+        if idCount = 0 then [||]
+        else
+            let arr = System.GC.AllocateUninitializedArray<uint16>(idCount)
+            let idByteCount = idCount * 2
+            let p = r.Pos
+            if System.BitConverter.IsLittleEndian then
+                MemoryMarshal.Cast<byte, uint16>(System.ReadOnlySpan<byte>(r.Bytes, p, idByteCount)).CopyTo(System.Span<uint16>(arr))
+            else
+                let mutable i = 0
+                while i < idCount do
+                    let idx = p + (i <<< 1)
+                    arr.[i] <- uint16 (int r.Bytes.[idx] ||| (int r.Bytes.[idx + 1] <<< 8))
+                    i <- i + 1
+            r.Pos <- p + idByteCount
+            arr
+    let posCount = r.ReadLength 8
+    if posCount = 0 then failwith "Invalid shared-Y glyph count"
+    let y0 = r.ReadFloat()
+    if posCount > (r.End - r.Pos) / 8 then failwith "Truncated VM document response"
+    let positions: (float * float)[] = Array.zeroCreate<float * float> posCount
+    let bytes = r.Bytes
+    let p0 = r.Pos
+    let mutable i = 0
+    while i < posCount do
+        let x = BinaryPrimitives.ReadDoubleLittleEndian(System.ReadOnlySpan<byte>(bytes, p0 + i * 8, 8))
+        positions.[i] <- (x, y0)
+        i <- i + 1
+    r.Pos <- p0 + posCount * 8
+    let face = r.ReadInt()
+    let size = r.ReadFloat()
+    let weight = r.ReadInt()
+    let italic = r.ReadBool()
+    ids, positions, face, size, weight, italic
+
 let rec private readOpListFromSlice (r: byref<SliceReader>) (resolveImage: int -> obj) (depth: int) : DrawOp list =
     let count = r.ReadLength 1
     if count = 0 then []
@@ -2211,6 +2361,9 @@ and private readOpFromSlice (r: byref<SliceReader>) (resolveImage: int -> obj) (
     | 35 -> FillText(r.ReadString(), r.ReadFloat(), r.ReadFloat())
     | 36 ->
         let ids, positions, face, size, weight, italic = readGlyphDataFromSlice &r
+        DrawGlyphs(ids, positions, face, size, weight, italic, r.ReadString())
+    | 59 ->
+        let ids, positions, face, size, weight, italic = readGlyphDataSharedYFromSlice &r
         DrawGlyphs(ids, positions, face, size, weight, italic, r.ReadString())
     | 37 -> SetFont(readFamiliesFromSlice &r, r.ReadFloat(), r.ReadInt(), r.ReadBool())
     | 38 -> DrawImage(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), readImageFromSlice &r resolveImage)
