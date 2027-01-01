@@ -517,14 +517,16 @@ type ScrollableCmds =
           HasScrollLayers: bool
           HasImages: bool
           FrameId: int64
-          Patch: PatchInfo option }
+          Patch: PatchInfo option
+          mutable PreparedNodes: ScrollNode list option }
 
 let emptyScrollableCmds : ScrollableCmds =
     { Nodes = []
       HasScrollLayers = false
       HasImages = false
       FrameId = 0L
-      Patch = None }
+      Patch = None
+      PreparedNodes = None }
 
 let scrollableStats (s: ScrollableCmds) : int * bool * bool =
     s.Nodes.Length, s.HasImages, s.HasScrollLayers
@@ -581,6 +583,7 @@ let private resizeToList (items: ResizeArray<'T>) : 'T list =
 
 let private dashedDashArray = [ 10.0<R.px>; 5.0<R.px> ]
 let private dottedDashArray = [ 2.0<R.px>; 3.0<R.px> ]
+let private zeroVec2 = R.vec2 0.0 0.0
 
 let inline private addListToResize (out: ResizeArray<'T>) (items: 'T list) =
     let mutable cur = items
@@ -604,8 +607,7 @@ let rec private resolveNodes (scrollX: float) (scrollY: float) (nodes: ScrollNod
                 let childCmds = resolveNodes scrollX scrollY children
                 if not childCmds.IsEmpty then
                     let m = evalScrollTransform scrollX scrollY kind
-                    if m = R.Matrix3x2.identity then addListToResize out childCmds
-                    else out.Add(Rbt.Renderer.Cmd.Group(m, 1.0, childCmds))
+                    out.Add(Rbt.Renderer.Cmd.Group(m, 1.0, childCmds))
             | WrapClip (path, fillRule, boundsClip, children) ->
                 let childCmds = resolveNodes scrollX scrollY children
                 if not childCmds.IsEmpty then
@@ -661,6 +663,61 @@ let resolveForComposition (scrollX: float) (scrollY: float) (scrollable: Scrolla
         else
             resolveNodes scrollX scrollY scrollable.Nodes
 
+let rec private prepareRasterNode (m: R.Matrix3x2) (node: ScrollNode) : ScrollNode =
+    match node with
+    | StaticCmds cmds ->
+        let cmds' = prepareRasterImages m cmds
+        if obj.ReferenceEquals(cmds', cmds) then node else StaticCmds cmds'
+    | DynamicLayer (kind, children) ->
+        let children' = prepareRasterNodes m children
+        if obj.ReferenceEquals(children', children) then node else DynamicLayer (kind, children')
+    | WrapClip (path, fillRule, boundsClip, children) ->
+        let children' = prepareRasterNodes m children
+        if obj.ReferenceEquals(children', children) then node else WrapClip (path, fillRule, boundsClip, children')
+    | WrapMask (mask, boundsClip, children) ->
+        let children' = prepareRasterNodes m children
+        if obj.ReferenceEquals(children', children) then node else WrapMask (mask, boundsClip, children')
+    | WrapGroup (gm, children) ->
+        let children' = prepareRasterNodes (R.Matrix3x2.multiply gm m) children
+        if obj.ReferenceEquals(children', children) then node else WrapGroup (gm, children')
+    | WrapFilter (filters, children) ->
+        let children' = prepareRasterNodes m children
+        if obj.ReferenceEquals(children', children) then node else WrapFilter (filters, children')
+    | WrapBlend (mode, children) ->
+        let children' = prepareRasterNodes m children
+        if obj.ReferenceEquals(children', children) then node else WrapBlend (mode, children')
+
+and private prepareRasterNodes (m: R.Matrix3x2) (nodes: ScrollNode list) : ScrollNode list =
+    let mutable cur = nodes
+    let mutable buf : ResizeArray<ScrollNode> = null
+    while not cur.IsEmpty do
+        let head = cur.Head
+        let head' = prepareRasterNode m head
+        if not (isNull buf) then
+            buf.Add(head')
+        elif not (obj.ReferenceEquals(head', head)) then
+            let b = ResizeArray<ScrollNode>()
+            let mutable prefix = nodes
+            while not (obj.ReferenceEquals(prefix, cur)) do
+                b.Add(prefix.Head)
+                prefix <- prefix.Tail
+            b.Add(head')
+            buf <- b
+        cur <- cur.Tail
+    if isNull buf then nodes
+    else resizeToList buf
+
+let private getPreparedNodes (s: ScrollableCmds) : ScrollNode list =
+    if not s.HasImages then s.Nodes
+    else
+        match s.PreparedNodes with
+        | Some pn -> pn
+        | None ->
+            // getReducedImage depends only on the linear part (M11..M22), so scroll translation is invariant.
+            let pn = prepareRasterNodes R.Matrix3x2.identity s.Nodes
+            s.PreparedNodes <- Some pn
+            pn
+
 /// A standalone, unzoomed viewport translated by the requested scroll.
 let resolveScroll (scrollX: float) (scrollY: float) (scrollable: ScrollableCmds) =
     let m = R.Matrix3x2.translate (-scrollX) (-scrollY)
@@ -681,10 +738,25 @@ let resolveScroll (scrollX: float) (scrollY: float) (scrollable: ScrollableCmds)
             (resolveNodes scrollX scrollY p.Fallback.Value |> prep) @ [ clearAndPatch ])
         [ Rbt.Renderer.Cmd.DamagePatch(scrollable.FrameId, p.BaseFrameId, Some p.Dirty, patchCmds, fallback) ]
     | None when scrollable.FrameId > 0L ->
-        let prepared = resolveForComposition scrollX scrollY scrollable |> prep
+        let preparedNodes = getPreparedNodes scrollable
+        let prepared =
+            if not scrollable.HasScrollLayers then
+                match preparedNodes with
+                | [] -> []
+                | [ StaticCmds cmds ] -> cmds
+                | nodes -> resolveNodes scrollX scrollY nodes
+            else
+                resolveNodes scrollX scrollY preparedNodes
         [ Rbt.Renderer.Cmd.DamagePatch(scrollable.FrameId, 0L, None, [], lazy prepared) ]
     | None ->
-        resolveForComposition scrollX scrollY scrollable |> prep
+        let preparedNodes = getPreparedNodes scrollable
+        if not scrollable.HasScrollLayers then
+            match preparedNodes with
+            | [] -> []
+            | [ StaticCmds cmds ] -> cmds
+            | nodes -> resolveNodes scrollX scrollY nodes
+        else
+            resolveNodes scrollX scrollY preparedNodes
 
 type private CmdBuffer =
     { StaticBuf: ResizeArray<Rbt.Renderer.Cmd>
@@ -1202,9 +1274,19 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
                   fontSize >= 4.0 && fontSize <= 48.0
                   && m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0
               let glyphs = Array.zeroCreate<Rbt.Renderer.Text.PositionedGlyph> glyphIds.Length
+              let mutable lastGy = System.Double.NaN
+              let mutable lastSnappedY = 0.0
               for i = 0 to glyphIds.Length - 1 do
                   let (gx, gy) = positions.[i]
-                  let y = if snapY then System.Math.Round(gy + m.DY, System.MidpointRounding.AwayFromZero) - m.DY else gy
+                  let y =
+                      if snapY then
+                          if gy = lastGy then lastSnappedY
+                          else
+                              let sy = System.Math.Round(gy + m.DY, System.MidpointRounding.AwayFromZero) - m.DY
+                              lastGy <- gy
+                              lastSnappedY <- sy
+                              sy
+                      else gy
                   glyphs.[i] <-
                       { Rbt.Renderer.Text.GlyphId = int glyphIds.[i]
                         Rbt.Renderer.Text.X = gx
@@ -1216,7 +1298,7 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
                   Glyphs = glyphs
                   Direction = Rbt.Shaper.Shaper.LeftToRight
               }
-              emit (Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 0.0 0.0, [run], R.Solid color))
+              emit (Rbt.Renderer.Cmd.DrawGlyphs(zeroVec2, [run], R.Solid color))
 
         | SetFont(families, size, weight, italic) ->
             ensureWritableState ()
@@ -1475,7 +1557,7 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
     closeTransforms ()
 
     let nodes = finishBufferNodes cmds
-    { Nodes = nodes; HasScrollLayers = cmds.HasDynamic; HasImages = hasImages; FrameId = 0L; Patch = None }
+    { Nodes = nodes; HasScrollLayers = cmds.HasDynamic; HasImages = hasImages; FrameId = 0L; Patch = None; PreparedNodes = None }
 
 and private buildPatchFromPrev (prevOpt: ScrollableCmds option) (dirty: R.Rect) (bgCol: R.Color) (patchRes: ScrollableCmds) : ScrollableCmds =
     let fid = allocFrameId ()
@@ -1514,7 +1596,8 @@ and private buildPatchFromPrev (prevOpt: ScrollableCmds option) (dirty: R.Rect) 
       HasScrollLayers = patchRes.HasScrollLayers
       HasImages = patchRes.HasImages || prevHasImages
       FrameId = fid
-      Patch = Some patchInfo }
+      Patch = Some patchInfo
+      PreparedNodes = None }
 
 and translateScrollableWithPrev (prev: ScrollableCmds option) (zoom: float) (ops: DrawOp list) : ScrollableCmds =
     match ops with
@@ -2056,13 +2139,23 @@ let rec private translateCmdBufRange
                         fontSize >= 4.0 && fontSize <= 48.0
                         && m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0
                     let glyphs = Array.zeroCreate<Rbt.Renderer.Text.PositionedGlyph> count
+                    let mutable lastGy = System.Double.NaN
+                    let mutable lastSnappedY = 0.0
                     for i = 0 to count - 1 do
                         let gx = posSpan.[i * 2]
                         let gy = posSpan.[i * 2 + 1]
-                        let y = if snapY then System.Math.Round(gy + m.DY, System.MidpointRounding.AwayFromZero) - m.DY else gy
+                        let y =
+                            if snapY then
+                                if gy = lastGy then lastSnappedY
+                                else
+                                    let sy = System.Math.Round(gy + m.DY, System.MidpointRounding.AwayFromZero) - m.DY
+                                    lastGy <- gy
+                                    lastSnappedY <- sy
+                                    sy
+                            else gy
                         glyphs.[i] <- { Rbt.Renderer.Text.GlyphId = int idsSpan.[i]; Rbt.Renderer.Text.X = gx; Rbt.Renderer.Text.Y = y; Rbt.Renderer.Text.XAdv = 0.0 }
                     let run : Rbt.Renderer.Text.GlyphRun = { Font = font; FontSize = fontSize; Glyphs = glyphs; Direction = Rbt.Shaper.Shaper.LeftToRight }
-                    emit (Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 0.0 0.0, [run], R.Solid color))
+                    emit (Rbt.Renderer.Cmd.DrawGlyphs(zeroVec2, [run], R.Solid color))
             | 37 -> // SetFont
                 ensureWritableState ()
                 let size = Browser.VmWire.cmdBufReadFloat buf p
@@ -2382,7 +2475,7 @@ let rec private translateCmdBufRange
 
     walk startPos endPos
     closeTransforms ()
-    { Nodes = finishBufferNodes cmds; HasScrollLayers = cmds.HasDynamic; HasImages = hasImages; FrameId = 0L; Patch = None }
+    { Nodes = finishBufferNodes cmds; HasScrollLayers = cmds.HasDynamic; HasImages = hasImages; FrameId = 0L; Patch = None; PreparedNodes = None }
 
 /// Phase 2 entry point (per-tab isolated): translates a flat "DSL1" CmdBufSlice directly into
 /// ScrollableCmds using an explicit previous frame instead of module-global `lastScrollable`.
@@ -2413,7 +2506,7 @@ let translateScrollableFromCmdBufWithPrev (prev: ScrollableCmds option) (zoom: f
             { inner with FrameId = fid; Patch = None }
     else
         let fid = allocFrameId ()
-        { Nodes = []; HasScrollLayers = false; HasImages = false; FrameId = fid; Patch = None }
+        { Nodes = []; HasScrollLayers = false; HasImages = false; FrameId = fid; Patch = None; PreparedNodes = None }
 
 /// Phase 2 entry point: translates a flat "DSL1" CmdBufSlice directly into ScrollableCmds
 /// with zero intermediate DrawOp or DrawOp list allocations.
