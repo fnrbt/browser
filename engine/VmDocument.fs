@@ -2551,6 +2551,7 @@ let private addClientFragment (byNode: Dictionary<int, ClientFragments>) id ownB
 let private indexClientBoxes (doc: Document) root projection =
     let byNode = Dictionary<int, ClientFragments>()
     let pending = Dictionary<int, SvgViewport list>()
+    let hasInnerScroll = not doc.InnerScroll.IsEmpty
     let rect matrix x y width height =
         match matrix with
         | None -> asClientRect (x,y,width,height)
@@ -2587,7 +2588,12 @@ let private indexClientBoxes (doc: Document) root projection =
             else
                 let childClips =
                     if clip && box.tag <> "html" && box.tag <> "body" then (depth, port) :: parents else parents
-                let sx, sy = Map.tryFind box.nodeId doc.InnerScroll |> Option.defaultValue (0.0, 0.0)
+                let sx, sy =
+                    if hasInnerScroll then
+                        match Map.tryFind box.nodeId doc.InnerScroll with
+                        | Some xy -> xy
+                        | None -> 0.0, 0.0
+                    else 0.0, 0.0
                 for child in box.children do
                     walk (x - sx) (y - sy) (fixedAncestor || fixedHere) matrix (depth + 1) childClips child
     walk -doc.ScrollX -doc.ScrollY false None 0 [] root
@@ -2680,24 +2686,30 @@ let rec private fragmentsFor (doc: Document) (index: ClientBoxIndex) (node: DomN
          | _ -> false)
     if not flattenedInline then found
     else
-        let indexed id =
-            match index.ByNode.TryGetValue id with
-            | true, part -> [part]
-            | _ -> []
-        let content =
-            MutableDom.effectiveChildren node |> List.collect (fun child ->
-                match fragmentsFor doc index child with
-                | true, part -> [part]
-                | _ -> [])
-        // ::before / ::after boxes carry the ids IncrementalLayout gives them (-id - 1000 / -2000).
-        let own = match found with | true, entry -> [entry] | _ -> []
-        match own @ indexed (-node.id - 1000) @ content @ indexed (-node.id - 2000) with
-        | [] -> found
-        | first :: rest ->
-            let merge (acc: ClientFragments) (part: ClientFragments) : ClientFragments =
-                { Bounds = DamageTracker.unionRect acc.Bounds part.Bounds
-                  Fragments = part.Fragments @ acc.Fragments; OwnBox = true }
-            let entry = List.fold merge { first with OwnBox = true } rest
+        let parts = ResizeArray<ClientFragments>()
+        match found with
+        | true, entry -> parts.Add entry
+        | _ -> ()
+        match index.ByNode.TryGetValue (-node.id - 1000) with
+        | true, part -> parts.Add part
+        | _ -> ()
+        for child in MutableDom.effectiveChildren node do
+            match fragmentsFor doc index child with
+            | true, part -> parts.Add part
+            | _ -> ()
+        // ::after boxes carry the ids IncrementalLayout gives them (-id - 2000).
+        match index.ByNode.TryGetValue (-node.id - 2000) with
+        | true, part -> parts.Add part
+        | _ -> ()
+        if parts.Count = 0 then found
+        else
+            let mutable accBounds = parts.[0].Bounds
+            let mutable accFrags = parts.[0].Fragments
+            for i = 1 to parts.Count - 1 do
+                let part = parts.[i]
+                accBounds <- DamageTracker.unionRect accBounds part.Bounds
+                accFrags <- part.Fragments @ accFrags
+            let entry = { Bounds = accBounds; Fragments = accFrags; OwnBox = true }
             // Stored complete, so the next read of this layout's index finds it directly.
             index.ByNode.[node.id] <- entry
             true, entry
@@ -2935,13 +2947,31 @@ let private styleForReadChecked (doc: Document) (indexed: Cascade.IndexedStylesh
                 match split [] all with
                 | None -> None, [], []
                 | Some (preceding, following) ->
-                    let elements = all |> List.filter (fun sibling -> (tag sibling).IsSome)
-                    let before = preceding |> List.filter (fun sibling -> (tag sibling).IsSome)
-                    let typeName = tag node |> Option.defaultValue ""
-                    let ofType nodes = nodes |> List.filter (fun sibling -> tag sibling = Some typeName) |> List.length
+                    let typeName = match tag node with Some t -> t | None -> ""
+                    let mutable beforeElems = 0
+                    let mutable beforeOfType = 0
+                    for sibling in preceding do
+                        match sibling.kind with
+                        | ElementNode (name, _, _, _) ->
+                            beforeElems <- beforeElems + 1
+                            if name = typeName then beforeOfType <- beforeOfType + 1
+                        | _ -> ()
+                    let mutable totalElems = beforeElems
+                    let mutable typeCount = beforeOfType
+                    match node.kind with
+                    | ElementNode (name, _, _, _) ->
+                        totalElems <- totalElems + 1
+                        if name = typeName then typeCount <- typeCount + 1
+                    | _ -> ()
+                    for sibling in following do
+                        match sibling.kind with
+                        | ElementNode (name, _, _, _) ->
+                            totalElems <- totalElems + 1
+                            if name = typeName then typeCount <- typeCount + 1
+                        | _ -> ()
                     let position: Cascade.SiblingContext =
-                        { Index = before.Length; TotalSiblings = elements.Length
-                          TypeIndex = ofType before; TypeCount = ofType elements; TagName = typeName }
+                        { Index = beforeElems; TotalSiblings = totalElems
+                          TypeIndex = beforeOfType; TypeCount = typeCount; TagName = typeName }
                     Some position, preceding, following
         let hasElementChild (node: DomNode) =
             MutableDom.effectiveChildren node
@@ -3288,6 +3318,7 @@ let private hit (doc: Document) vx vy =
         | Some _ ->
             match node.parent with Some parent -> withinTarget parent | None -> false
         | None -> false
+    let hasInnerScroll = not doc.InnerScroll.IsEmpty
     let rec walk ax ay fixedAncestor clipped px py (box: IncrementalLayout.MLayoutBox) =
         if box.style.Display <> Style.DisplayNone then
             let fixedHere = box.style.Position = Style.Fixed && not fixedAncestor
@@ -3388,7 +3419,12 @@ let private hit (doc: Document) vx vy =
             // Paint order: negative z-index, in-flow content, positioned boxes with z-index
             // auto / 0, then positive z-index (TodoMVC's transparent .toggle checkbox is
             // absolutely positioned before the label it covers).
-            let sx, sy = Map.tryFind box.nodeId doc.InnerScroll |> Option.defaultValue (0.0, 0.0)
+            let sx, sy =
+                if hasInnerScroll then
+                    match Map.tryFind box.nodeId doc.InnerScroll with
+                    | Some xy -> xy
+                    | None -> 0.0, 0.0
+                else 0.0, 0.0
             if box.tag = "svg" then
                 if not childClipped && inside then
                     match SvgLayout.hit (svgScene doc box) (px-x) (py-y) with
