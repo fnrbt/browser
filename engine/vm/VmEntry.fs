@@ -236,10 +236,28 @@ module private DocumentRuntime =
             cmdBufBuilder <- Some b
             b
 
-    let mutable private lastFramePaint :
-        (IncrementalLayout.MLayoutBox * Browser.Selection.SelectionRange option * Map<int, float * float> *
-         (int * Browser.Style.Style option) list * float * float * float * int64 * int *
-         float * float * DrawOp.Color) option = None
+    type private LastFramePaint = {
+        Root: IncrementalLayout.MLayoutBox
+        Selection: Browser.Selection.SelectionRange option
+        InnerScroll: Map<int, float * float>
+        TopLayer: (int * Browser.Style.Style option) list
+        Width: float
+        Height: float
+        Scale: float
+        Epoch: int64
+        BandIdx: int
+        PaintedMinY: float
+        PaintedMaxY: float
+        TotalW: float
+        TotalH: float
+        Background: DrawOp.Color
+        HasTimeAnim: bool
+        AnimNow: float
+        AnimOverrides: Map<MutableDom.NodeId, Style.Style>
+        CssAnimRemainingMs: float
+    }
+
+    let mutable private lastFramePaint : LastFramePaint option = None
 
     let mutable private lastPatchDepth = 0
     [<Literal>]
@@ -570,6 +588,28 @@ module private DocumentRuntime =
             | 2 -> Error (failure r)
             | _ -> Error "Invalid decompress response")
 
+    /// System font faces parsed in this VM world (immutable OS font handles from SharedFontShm).
+    /// Lives in EmbedderModuleRoot; survives across navigations and must NOT be cleared on OpReset.
+    let private systemFaceCache = System.Collections.Generic.Dictionary<int, Fonts.Face>()
+    /// Parsed webfont faces keyed by host content-addressed handle; survives across OpReset.
+    let private webFontFaceCache = System.Collections.Generic.Dictionary<int, Fonts.Face>()
+    /// Cached host system fontconfig matches keyed by lowercased spec; survives across OpReset.
+    let private systemMatchCache = System.Collections.Generic.Dictionary<string, Fonts.SystemMatch>(System.StringComparer.Ordinal)
+    /// Cached host default catalog face handle (`Some` once queried); survives across OpReset.
+    let mutable private cachedDefaultFace : int option option = None
+
+    let private cacheAndSeedWebFontFace (handle: int) (bytes: byte[]) =
+        let fonts = Fonts.installed ()
+        if not fonts.Offline then
+            match webFontFaceCache.TryGetValue handle with
+            | true, cached ->
+                Fonts.seedFace fonts handle cached
+            | _ ->
+                if Fonts.prepareWebFont fonts handle bytes && webFontFaceCache.Count < 256 then
+                    match Fonts.tryGetReadyFace fonts handle with
+                    | Some face -> webFontFaceCache.[handle] <- face
+                    | None -> ()
+
     /// A web font: the host fetches `url` and answers with its bytes and its handle for them,
     /// or that the download has not ended yet.
     let fontFace url : VmDocument.FontAnswer =
@@ -590,7 +630,10 @@ module private DocumentRuntime =
                             Native.hostBufferRelease chain |> ignore
                             eprintfn "[vm-font] invalid font handle url=%s handle=%d" url handle
                             VmDocument.FontFailed
-                        else VmDocument.FontLoaded (handle, chainBytes chain)
+                        else
+                            let rawBytes = chainBytes chain
+                            cacheAndSeedWebFontFace handle rawBytes
+                            VmDocument.FontLoaded (handle, rawBytes)
                     | 12 -> VmDocument.FontPending
                     | 2 ->
                         let reason = failure r
@@ -637,6 +680,7 @@ module private DocumentRuntime =
                             let byteLen = readInt r
                             let rawBytes = readBytes r byteLen
                             if handle > 0 && rawBytes.Length > 0 then
+                                cacheAndSeedWebFontFace handle rawBytes
                                 VmDocument.FontLoaded (handle, rawBytes)
                             else
                                 eprintfn "[vm-font] invalid batched font payload url=%s handle=%d len=%d" url handle rawBytes.Length
@@ -685,15 +729,14 @@ module private DocumentRuntime =
                     let n = readInt r
                     if n < 0 || n > 4096 || n > r.Remaining() / 4 then failwith "Invalid font family count"
                     let families = List.init n (fun _ -> readString r)
-                    if Fonts.deliverMatchChanged fonts (fst requests.[i]) (Fonts.makeSystemMatch (if handle = 0 then None else Some handle) families) then
+                    let key = fst requests.[i]
+                    let answer = Fonts.makeSystemMatch (if handle = 0 then None else Some handle) families
+                    systemMatchCache.[key] <- answer
+                    if Fonts.deliverMatchChanged fonts key answer then
                         changed <- true
                 changed
             | 2 -> failwith (failure r)
             | _ -> failwith "Unexpected font match response")
-
-    /// System font faces parsed in this VM world (immutable OS font handles from SharedFontShm).
-    /// Lives in EmbedderModuleRoot; survives across navigations and must NOT be cleared on OpReset.
-    let private systemFaceCache = System.Collections.Generic.Dictionary<int, Fonts.Face>()
 
     let private beU16 (b: byte[]) (o: int) =
         (int b.[o] <<< 8) ||| int b.[o + 1]
@@ -869,6 +912,31 @@ module private DocumentRuntime =
         ResourceStore.install resources
         Fonts.install fonts
 
+    /// Pre-seed a new document's `Fonts.Store` with system catalog/match/face caches before Pass 1.
+    let preseedSystemFonts (fonts: Fonts.Store) =
+        if not fonts.Offline && Fonts.catalogPending fonts then
+            match cachedDefaultFace with
+            | Some defFace ->
+                fonts.Matches.Clear()
+                Fonts.deliverCatalog fonts defFace
+                for kv in systemMatchCache do
+                    Fonts.deliverMatchChanged fonts kv.Key kv.Value |> ignore
+                let mutable toSeed : ResizeArray<int> = null
+                for kv in fonts.Faces do
+                    match kv.Value with
+                    | Fonts.FacePending ->
+                        if systemFaceCache.ContainsKey kv.Key then
+                            if isNull toSeed then toSeed <- ResizeArray<int>()
+                            toSeed.Add kv.Key
+                    | _ -> ()
+                if not (isNull toSeed) then
+                    for i = 0 to toSeed.Count - 1 do
+                        let h = toSeed.[i]
+                        match systemFaceCache.TryGetValue h with
+                        | true, face -> Fonts.deliverCachedFace fonts h face
+                        | _ -> ()
+            | None -> ()
+
     /// Deliver the font answers the document waits for: the catalog, system answers, face bytes.
     let private deliverFonts (doc: VmDocument.Document) =
         let fonts = doc.Fonts
@@ -877,15 +945,30 @@ module private DocumentRuntime =
             // Fonts.create () pre-populates catalogSpecs (); clear them so startup only delivers
             // the default face and system matches/faces are fetched lazily as layout/CSS requests them.
             fonts.Matches.Clear()
-            Fonts.deliverCatalog fonts (fontCatalog ())
+            let defFace =
+                match cachedDefaultFace with
+                | Some cached -> cached
+                | None ->
+                    let f = fontCatalog ()
+                    cachedDefaultFace <- Some f
+                    f
+            Fonts.deliverCatalog fonts defFace
         let pending = Fonts.pendingMatches fonts
         if not pending.IsEmpty then
-            let requests = List.toArray pending
-            let mutable start = 0
-            while start < requests.Length do
-                let count = min maxFontMatchBatch (requests.Length - start)
-                deliverFontMatches fonts requests start count |> ignore
-                start <- start + count
+            let missing = ResizeArray<string * string>()
+            for (k, spec) in pending do
+                match systemMatchCache.TryGetValue k with
+                | true, cached ->
+                    Fonts.deliverMatchChanged fonts k cached |> ignore
+                | _ ->
+                    missing.Add(k, spec)
+            if missing.Count > 0 then
+                let requests = missing.ToArray()
+                let mutable start = 0
+                while start < requests.Length do
+                    let count = min maxFontMatchBatch (requests.Length - start)
+                    deliverFontMatches fonts requests start count |> ignore
+                    start <- start + count
         for handle in Fonts.pendingFaces fonts do
             match systemFaceCache.TryGetValue handle with
             | true, cached ->
@@ -1038,7 +1121,7 @@ module private DocumentRuntime =
         (totalW: float)
         (totalH: float)
         (scrollX: float)
-        (scrollY: float) : Map<MutableDom.NodeId, Style.Style> * bool * float =
+        (scrollY: float) : Map<MutableDom.NodeId, Style.Style> * bool * bool * float * float =
         let sheetChanged =
             match lastKeyframesSheet with
             | Some prev -> not (obj.ReferenceEquals(prev, doc.Sheet))
@@ -1051,12 +1134,12 @@ module private DocumentRuntime =
             lastAnimRoot <- null
             lastAnimSheet <- null
             lastHasAnim <- false
-        if lastKeyframes.IsEmpty then Map.empty, false, 0.0
+        if lastKeyframes.IsEmpty then Map.empty, false, false, 0.0, System.Double.NaN
         elif not lastHasAnim
              && obj.ReferenceEquals(lastAnimDoc, box doc)
              && obj.ReferenceEquals(lastAnimRoot, box root)
              && obj.ReferenceEquals(lastAnimSheet, box doc.Sheet) then
-            Map.empty, false, 0.0
+            Map.empty, false, false, 0.0, System.Double.NaN
         else
             let now = perfNowMs ()
             let htmlBox, _ = canvasBox root
@@ -1069,7 +1152,8 @@ module private DocumentRuntime =
                   MaxScrollX = max 0.0 (totalW - width)
                   ViewportH = height }
             let mutable overrides = Map.empty
-            let mutable hasDynamic = false
+            let mutable hasTimeAnim = false
+            let mutable hasScrollAnim = false
             let mutable anyAnimFound = false
             let mutable finiteAnimRemainingMs = 0.0
             let rec walk absX absY (box: IncrementalLayout.MLayoutBox) =
@@ -1168,9 +1252,9 @@ module private DocumentRuntime =
                                                     if rem > finiteAnimRemainingMs then finiteAnimRemainingMs <- rem
                                                 true
                                             else false
-                                    if stillRunning then hasDynamic <- true
+                                    if stillRunning then hasTimeAnim <- true
                                 | _ ->
-                                    hasDynamic <- true
+                                    hasScrollAnim <- true
                                     match Transition.scrollProgress activeAnim scrollCtx with
                                     | Some p ->
                                         currentBase <- Transition.scrollAnimatedStyle activeAnim p
@@ -1187,7 +1271,7 @@ module private DocumentRuntime =
             lastAnimRoot <- box root
             lastAnimSheet <- box doc.Sheet
             lastHasAnim <- anyAnimFound
-            overrides, hasDynamic, finiteAnimRemainingMs
+            overrides, hasTimeAnim, hasScrollAnim, finiteAnimRemainingMs, (if hasTimeAnim then now else System.Double.NaN)
 
     let private settleProbeFonts doc =
         let changed = deliverFonts doc
@@ -1241,13 +1325,15 @@ module private DocumentRuntime =
         let scrollX, scrollY = doc.ScrollX, doc.ScrollY
         let bandStep = max 256.0 (floor height)
         let bandIdx = int (floor (max 0.0 scrollY / bandStep))
-        // The ready list extends half a viewport beyond both ends of its band.
-        // Keep half that overscan in reserve. Always test against the painted
-        // band, not the last scroll position, so repeated hits cannot drift.
-        let coversViewport paintedBand =
-            let start = float paintedBand * bandStep
-            let margin = height * 0.25
-            scrollY >= start - margin && scrollY <= start + bandStep + margin
+        let bandStart = float bandIdx * bandStep
+        let topPad = if bandIdx = 0 then 64.0 else height * 0.5
+        let paintMinY = bandStart - topPad
+        let paintMaxY = bandStart + bandStep + height * 1.5 + 16.0
+        // Always test against the actual painted band bounds, not the last scroll position,
+        // so repeated hits cannot drift.
+        let coversViewport (prev: LastFramePaint) =
+            (scrollY >= prev.PaintedMinY + 16.0 || (prev.BandIdx = 0 && scrollY >= prev.PaintedMinY))
+            && scrollY + height <= prev.PaintedMaxY - 16.0
         let root =
             match precomputedRoot with
             | Some r -> r
@@ -1255,26 +1341,33 @@ module private DocumentRuntime =
         mark 2
         doc.Layout <- Some root
         let topLayer = VmDocument.topLayerForPaint doc
-        let unchangedHit =
+        let baseUnchanged =
             match lastFramePaint with
-            | Some (prevRoot, prevSelection, prevInnerScroll, prevTopLayer, prevWidth, prevHeight, prevScale, prevEpoch, prevBandIdx, prevW, prevH, prevBg)
-                when obj.ReferenceEquals(prevRoot, root)
-                     && prevSelection = doc.Selection
-                     && prevInnerScroll = doc.InnerScroll
-                     && prevTopLayer = topLayer
-                     && prevWidth = width
-                     && prevHeight = height
-                     && prevScale = doc.LastScale
-                     && prevEpoch = paintEpoch
-                     && coversViewport prevBandIdx
+            | Some prev
+                when obj.ReferenceEquals(prev.Root, root)
+                     && prev.Selection = doc.Selection
+                     && prev.InnerScroll = doc.InnerScroll
+                     && prev.TopLayer = topLayer
+                     && prev.Width = width
+                     && prev.Height = height
+                     && prev.Scale = doc.LastScale
+                     && prev.Epoch = paintEpoch
+                     && coversViewport prev
                      && not doc.ResourcesDirty ->
-                Some (prevW, prevH, prevBg)
+                Some prev
             | _ -> None
         let waapiRem = Browser.DomBindings.Install.finiteAnimationRemainingMs ()
-        match unchangedHit with
-        | Some (cw, ch, bg) ->
+        let immediateHit =
+            match baseUnchanged with
+            | Some prev when not prev.HasTimeAnim ->
+                Some (prev.TotalW, prev.TotalH, prev.Background, waapiRem)
+            | Some prev when prev.HasTimeAnim && perfNowMs () = prev.AnimNow ->
+                Some (prev.TotalW, prev.TotalH, prev.Background, max prev.CssAnimRemainingMs waapiRem)
+            | _ -> None
+        match immediateHit with
+        | Some (cw, ch, bg, remMs) ->
             mark 3
-            let animRemInt = if waapiRem > 0.0 then int (ceil waapiRem) else 0
+            let animRemInt = if remMs > 0.0 then int (ceil remMs) else 0
             cw, ch, bg, [], true, animRemInt
         | None ->
             let html, body = canvasBox root
@@ -1297,25 +1390,51 @@ module private DocumentRuntime =
                         let iw, ih = float bitmap.W, float bitmap.H
                         let s = max (width / iw) (height / ih)
                         let w, h = iw * s, ih * s
-                        [ DrawOp.DrawImage(scrollX + (width - w) / 2.0, scrollY + (height - h) / 2.0, w, h, bitmap) ]
+                        [ DrawOp.Save
+                          DrawOp.TranslateViewportFixed
+                          DrawOp.DrawImage((width - w) / 2.0, (height - h) / 2.0, w, h, bitmap)
+                          DrawOp.Restore ]
                     | _ -> []
                 | None -> []
             let totalW, totalH =
                 match lastFramePaint, doc.LastPaintOnlyPatch with
-                | Some (prevRoot, _, _, _, prevWidth, prevHeight, prevScale, prevEpoch, prevBandIdx, prevW, prevH, _),
-                  Some (patchPrevRoot, patchNewRoot, _)
-                    when obj.ReferenceEquals(prevRoot, patchPrevRoot)
+                | Some prev, Some (patchPrevRoot, patchNewRoot, _)
+                    when obj.ReferenceEquals(prev.Root, patchPrevRoot)
                          && obj.ReferenceEquals(root, patchNewRoot)
-                         && prevWidth = width && prevHeight = height
-                         && prevScale = doc.LastScale
-                         && prevEpoch = paintEpoch
-                         && prevBandIdx = bandIdx ->
-                    prevW, prevH
+                         && prev.Width = width && prev.Height = height
+                         && prev.Scale = doc.LastScale
+                         && prev.Epoch = paintEpoch
+                         && prev.BandIdx = bandIdx ->
+                    prev.TotalW, prev.TotalH
                 | _ ->
                     let w, h = extent root
                     max width w, max height h
-            let animOverrides, hasDynamicAnim, cssAnimRemainingMs = buildCssAnimationOverrides doc root width height totalW totalH scrollX scrollY
+            let animOverrides, hasTimeAnim, hasScrollAnim, cssAnimRemainingMs, animNow =
+                buildCssAnimationOverrides doc root width height totalW totalH scrollX scrollY
             let finiteAnimRemainingMs = max cssAnimRemainingMs waapiRem
+            let animUnchangedHit =
+                match baseUnchanged with
+                | Some prev
+                    when prev.HasTimeAnim
+                         && not hasScrollAnim
+                         && prev.TotalW = totalW && prev.TotalH = totalH
+                         && prev.Background = background
+                         && (obj.ReferenceEquals(animOverrides, prev.AnimOverrides)
+                             || (animOverrides.Count = prev.AnimOverrides.Count && animOverrides = prev.AnimOverrides)) ->
+                    Some prev
+                | _ -> None
+            match animUnchangedHit with
+            | Some prev ->
+                lastFramePaint <-
+                    Some { prev with
+                             HasTimeAnim = hasTimeAnim
+                             AnimNow = animNow
+                             AnimOverrides = animOverrides
+                             CssAnimRemainingMs = cssAnimRemainingMs }
+                mark 3
+                let animRemInt = if finiteAnimRemainingMs > 0.0 then int (ceil finiteAnimRemainingMs) else 0
+                prev.TotalW, prev.TotalH, prev.Background, [], true, animRemInt
+            | None ->
             // The persistent selection and DOM live in the traced document root.
             // Paint's legacy globals are borrowed only for this synchronous call.
             let oldSelection = Browser.Selection.currentSelection
@@ -1329,7 +1448,7 @@ module private DocumentRuntime =
             let oldTextNodes = Paint.selectionTextNodes
             let oldTextOffsets = Paint.selectionTextOffsets
             let oldStyleOverrides = Paint.styleOverrides
-            let mutable scrollDepBg = hasDynamicAnim
+            let mutable scrollDepBg = hasScrollAnim
             let preReady =
                 doc.ReadyState = "complete"
                 && doc.PendingImages.IsEmpty
@@ -1341,24 +1460,24 @@ module private DocumentRuntime =
                 let candidate = doc.LastPaintOnlyPatch
                 doc.LastPaintOnlyPatch <- None
                 match lastFramePaint, candidate with
-                | Some (prevRoot, prevSelection, prevInnerScroll, prevTopLayer, prevWidth, prevHeight, prevScale, prevEpoch, prevBandIdx, prevW, prevH, prevBg),
-                  Some (patchPrevRoot, patchNewRoot, dirty)
+                | Some prev, Some (patchPrevRoot, patchNewRoot, dirty)
                     when preReady
                          && lastPatchDepth < maxPatchDepth
-                         && obj.ReferenceEquals(prevRoot, patchPrevRoot)
+                         && obj.ReferenceEquals(prev.Root, patchPrevRoot)
                          && obj.ReferenceEquals(root, patchNewRoot)
-                         && prevSelection = doc.Selection && doc.Selection.IsNone
-                         && prevInnerScroll = doc.InnerScroll
-                         && prevTopLayer = topLayer && topLayer.IsEmpty
-                         && prevWidth = width && prevHeight = height
-                         && prevScale = doc.LastScale
-                         && prevEpoch = paintEpoch
-                         && prevBandIdx = bandIdx
-                         && prevW = totalW && prevH = totalH
-                         && prevBg = background
+                         && prev.Selection = doc.Selection && doc.Selection.IsNone
+                         && prev.InnerScroll = doc.InnerScroll
+                         && prev.TopLayer = topLayer && topLayer.IsEmpty
+                         && prev.Width = width && prev.Height = height
+                         && prev.Scale = doc.LastScale
+                         && prev.Epoch = paintEpoch
+                         && prev.BandIdx = bandIdx
+                         && prev.TotalW = totalW && prev.TotalH = totalH
+                         && prev.Background = background
                          && bgOps.IsEmpty
                          && animOverrides.IsEmpty
-                         && not hasDynamicAnim
+                         && not hasTimeAnim
+                         && not hasScrollAnim
                          && not doc.ResourcesDirty
                          && Browser.Selection.focusedEditableId.IsNone
                          && dirty.width > 0.0 && dirty.height > 0.0
@@ -1405,16 +1524,14 @@ module private DocumentRuntime =
                                 if dw <= 0.0 || dh <= 0.0 then []
                                 else Paint.paintWithStackingClipRect dx dy (dx + dw) (dy + dh) stacking root
                             if Paint.usedScrollDependentBackground then
-                                let bandStart = float bandIdx * bandStep
-                                bgOps @ Paint.paintWithStackingViewport (bandStart - height * 0.5) (bandStart + bandStep + height * 1.5) stacking root
+                                bgOps @ Paint.paintWithStackingViewport paintMinY paintMaxY stacking root
                             else
                                 usedDamagePatch <- true
                                 [ DrawOp.DamagePatch(dx, dy, dw, dh, background, patchOps) ]
                         | None ->
                             let painted =
                                 if preReady then
-                                    let bandStart = float bandIdx * bandStep
-                                    Paint.paintWithStackingViewport (bandStart - height * 0.5) (bandStart + bandStep + height * 1.5) stacking root
+                                    Paint.paintWithStackingViewport paintMinY paintMaxY stacking root
                                 else
                                     Paint.paintWithStackingViewport (scrollY - height * 0.5) (scrollY + height * 1.5) stacking root
                             bgOps @ painted
@@ -1433,10 +1550,27 @@ module private DocumentRuntime =
                     Paint.selectionTextOffsets <- oldTextOffsets
                     Paint.styleOverrides <- oldStyleOverrides
                     Paint.topLayer <- []
-            if preReady && bgOps.IsEmpty && not scrollDepBg then
+            if preReady && not scrollDepBg then
                 lastPatchDepth <- if usedDamagePatch then lastPatchDepth + 1 else 0
                 lastFramePaint <-
-                    Some (root, doc.Selection, doc.InnerScroll, topLayer, width, height, doc.LastScale, paintEpoch, bandIdx, totalW, totalH, background)
+                    Some { Root = root
+                           Selection = doc.Selection
+                           InnerScroll = doc.InnerScroll
+                           TopLayer = topLayer
+                           Width = width
+                           Height = height
+                           Scale = doc.LastScale
+                           Epoch = paintEpoch
+                           BandIdx = bandIdx
+                           PaintedMinY = paintMinY
+                           PaintedMaxY = paintMaxY
+                           TotalW = totalW
+                           TotalH = totalH
+                           Background = background
+                           HasTimeAnim = hasTimeAnim
+                           AnimNow = animNow
+                           AnimOverrides = animOverrides
+                           CssAnimRemainingMs = cssAnimRemainingMs }
             else
                 lastPatchDepth <- 0
                 lastFramePaint <- None
@@ -2810,6 +2944,7 @@ let documentMain (iterations: int) : int64 =
                         DocumentRuntime.query (fun w -> w.Byte 202; Browser.VmWire.writeString w msg) (fun r -> r.Byte() |> ignore))
                 Native.storeDocumentState (Some doc)
                 DocumentRuntime.install doc.Resources doc.Fonts
+                DocumentRuntime.preseedSystemFonts doc.Fonts
                 doc.ViewWidth <- width
                 doc.ViewHeight <- height
                 doc.LastScale <- scale

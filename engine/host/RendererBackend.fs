@@ -9,53 +9,8 @@ open Browser.DrawOp
 // Module abbreviation to avoid name conflicts with DrawOp's Color, FillRule, Filter, etc.
 module R = Rbt.Renderer.Types
 
-let private reducedImageCache =
-    ConditionalWeakTable<R.Framebuffer, ConcurrentDictionary<struct (int * int * int * int * int * int), R.Framebuffer * R.Rect>>()
-
 let private getReducedImage (srcFb: R.Framebuffer) (srcRect: R.Rect) (dstRect: R.Rect) (transform: R.Matrix3x2) : R.Framebuffer * R.Rect * R.Rect * bool =
-    let sx, sy = float srcRect.Pos.X, float srcRect.Pos.Y
-    let sw, sh = float srcRect.Size.X, float srcRect.Size.Y
-    let dx, dy = float dstRect.Pos.X, float dstRect.Pos.Y
-    let dw, dh = float dstRect.Size.X, float dstRect.Size.Y
-    let xAxis = sqrt (transform.M11 * transform.M11 + transform.M12 * transform.M12)
-    let yAxis = sqrt (transform.M21 * transform.M21 + transform.M22 * transform.M22)
-    let determinant = abs (transform.M11 * transform.M22 - transform.M12 * transform.M21)
-    let xLength = if yAxis > 0.0 then abs dw * determinant / yAxis else 0.0
-    let yLength = if xAxis > 0.0 then abs dh * determinant / xAxis else 0.0
-    let isAxisAlignedUnscaled =
-        transform.M11 = 1.0 && transform.M12 = 0.0 && transform.M21 = 0.0 && transform.M22 = 1.0
-    if srcFb.W <= 0 || srcFb.H <= 0 || sw <= 0.0 || sh <= 0.0 || xLength <= 0.0 || yLength <= 0.0 ||
-       (xLength >= sw && yLength >= sh) then
-        srcFb, srcRect, dstRect, true
-    else
-        let targetW =
-            if isAxisAlignedUnscaled then float (max 1 (int (round (min sw xLength))))
-            else min sw xLength
-        let targetH =
-            if isAxisAlignedUnscaled then float (max 1 (int (round (min sh yLength))))
-            else min sh yLength
-        let rw = max 1 (int (ceil targetW))
-        let rh = max 1 (int (ceil targetH))
-        let key =
-            struct (
-                int (round (sx * 100.0)),
-                int (round (sy * 100.0)),
-                int (round (sw * 100.0)),
-                int (round (sh * 100.0)),
-                rw,
-                rh)
-        let perFb = reducedImageCache.GetOrCreateValue(srcFb)
-        let reducedFb, reducedSrc =
-            perFb.GetOrAdd(key, fun _ ->
-                let targetDst = R.rect dx dy (float rw) (float rh)
-                Rbt.Renderer.ImageReduction.prepare srcFb srcRect targetDst R.Matrix3x2.identity)
-        if isAxisAlignedUnscaled && xLength <= sw && yLength <= sh
-           && abs (float reducedFb.W - dw) <= 1.0 && abs (float reducedFb.H - dh) <= 1.0 then
-            // Pre-filtered to 1:1 device pixels; smooth=false hits tryDrawImageUnscaled span CopyTo
-            // even at fractional dx/dy without losing prefilter quality.
-            reducedFb, reducedSrc, R.rect dx dy (float reducedFb.W) (float reducedFb.H), false
-        else
-            reducedFb, reducedSrc, dstRect, true
+    Rbt.Renderer.Raster.getReducedImageCached srcFb srcRect dstRect transform
 
 // Prepare visible raster images after culling: defer expensive ImageReduction
 // downscaling until offscreen images are culled away.
@@ -663,36 +618,101 @@ let resolveForComposition (scrollX: float) (scrollY: float) (scrollable: Scrolla
         else
             resolveNodes scrollX scrollY scrollable.Nodes
 
-let rec private prepareRasterNode (m: R.Matrix3x2) (node: ScrollNode) : ScrollNode =
+// Defer ImageReduction.prepare into Raster.fs after viewport culling by rewriting
+// smooth DrawImage nodes to DrawImageReduced (zero eager downscaling of offscreen images).
+let rec private deferRasterCmd (cmd: Rbt.Renderer.Cmd) : Rbt.Renderer.Cmd =
+    match cmd with
+    | Rbt.Renderer.Cmd.DrawImage(src, region, dst, true) ->
+        Rbt.Renderer.Cmd.DrawImageReduced(src, region, dst, true)
+    | Rbt.Renderer.Cmd.Group(gm, op, children) ->
+        let children' = deferRasterImages children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Group(gm, op, children')
+    | Rbt.Renderer.Cmd.Clip(p, r, children) ->
+        let children' = deferRasterImages children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Clip(p, r, children')
+    | Rbt.Renderer.Cmd.Mask(mask, children) ->
+        let children' = deferRasterImages children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Mask(mask, children')
+    | Rbt.Renderer.Cmd.Filtered(fs, children) ->
+        let children' = deferRasterImages children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Filtered(fs, children')
+    | Rbt.Renderer.Cmd.Blend(bm, children) ->
+        let children' = deferRasterImages children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Blend(bm, children')
+    | Rbt.Renderer.Cmd.AntiAlias(s, children) ->
+        let children' = deferRasterImages children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.AntiAlias(s, children')
+    | Rbt.Renderer.Cmd.BackdropFilter(p, r, fs, children) ->
+        let children' = deferRasterImages children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.BackdropFilter(p, r, fs, children')
+    | Rbt.Renderer.Cmd.TransparencyGroup(iso, ko, op, bm, mask, children) ->
+        let children' = deferRasterImages children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.TransparencyGroup(iso, ko, op, bm, mask, children')
+    | Rbt.Renderer.Cmd.ColorManagedGroup(conv, iso, ko, op, bm, mask, children) ->
+        let children' = deferRasterImages children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.ColorManagedGroup(conv, iso, ko, op, bm, mask, children')
+    | Rbt.Renderer.Cmd.ColorManagedGroup4(conv, iso, ko, op, bm, mask, children) ->
+        let children' = deferRasterImages children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.ColorManagedGroup4(conv, iso, ko, op, bm, mask, children')
+    | Rbt.Renderer.Cmd.SaveRestore children ->
+        let children' = deferRasterImages children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.SaveRestore children'
+    | other -> other
+
+and private deferRasterImages (commands: Rbt.Renderer.Cmd list) : Rbt.Renderer.Cmd list =
+    let mutable cur = commands
+    let mutable buf : ResizeArray<Rbt.Renderer.Cmd> = null
+    while not cur.IsEmpty do
+        let head = cur.Head
+        let head' = deferRasterCmd head
+        if not (isNull buf) then
+            buf.Add(head')
+        elif not (obj.ReferenceEquals(head', head)) then
+            let b = ResizeArray<Rbt.Renderer.Cmd>()
+            let mutable prefix = commands
+            while not (obj.ReferenceEquals(prefix, cur)) do
+                b.Add(prefix.Head)
+                prefix <- prefix.Tail
+            b.Add(head')
+            buf <- b
+        cur <- cur.Tail
+    if isNull buf then commands
+    else
+        let mutable acc = []
+        for i = buf.Count - 1 downto 0 do
+            acc <- buf.[i] :: acc
+        acc
+
+let rec private deferRasterNode (node: ScrollNode) : ScrollNode =
     match node with
     | StaticCmds cmds ->
-        let cmds' = prepareRasterImages m cmds
+        let cmds' = deferRasterImages cmds
         if obj.ReferenceEquals(cmds', cmds) then node else StaticCmds cmds'
     | DynamicLayer (kind, children) ->
-        let children' = prepareRasterNodes m children
+        let children' = deferRasterNodes children
         if obj.ReferenceEquals(children', children) then node else DynamicLayer (kind, children')
     | WrapClip (path, fillRule, boundsClip, children) ->
-        let children' = prepareRasterNodes m children
+        let children' = deferRasterNodes children
         if obj.ReferenceEquals(children', children) then node else WrapClip (path, fillRule, boundsClip, children')
     | WrapMask (mask, boundsClip, children) ->
-        let children' = prepareRasterNodes m children
+        let children' = deferRasterNodes children
         if obj.ReferenceEquals(children', children) then node else WrapMask (mask, boundsClip, children')
     | WrapGroup (gm, children) ->
-        let children' = prepareRasterNodes (R.Matrix3x2.multiply gm m) children
+        let children' = deferRasterNodes children
         if obj.ReferenceEquals(children', children) then node else WrapGroup (gm, children')
     | WrapFilter (filters, children) ->
-        let children' = prepareRasterNodes m children
+        let children' = deferRasterNodes children
         if obj.ReferenceEquals(children', children) then node else WrapFilter (filters, children')
     | WrapBlend (mode, children) ->
-        let children' = prepareRasterNodes m children
+        let children' = deferRasterNodes children
         if obj.ReferenceEquals(children', children) then node else WrapBlend (mode, children')
 
-and private prepareRasterNodes (m: R.Matrix3x2) (nodes: ScrollNode list) : ScrollNode list =
+and private deferRasterNodes (nodes: ScrollNode list) : ScrollNode list =
     let mutable cur = nodes
     let mutable buf : ResizeArray<ScrollNode> = null
     while not cur.IsEmpty do
         let head = cur.Head
-        let head' = prepareRasterNode m head
+        let head' = deferRasterNode head
         if not (isNull buf) then
             buf.Add(head')
         elif not (obj.ReferenceEquals(head', head)) then
@@ -713,15 +733,14 @@ let private getPreparedNodes (s: ScrollableCmds) : ScrollNode list =
         match s.PreparedNodes with
         | Some pn -> pn
         | None ->
-            // getReducedImage depends only on the linear part (M11..M22), so scroll translation is invariant.
-            let pn = prepareRasterNodes R.Matrix3x2.identity s.Nodes
+            // Defer ImageReduction.prepare to Raster.fs after viewport culling, preserving ReferenceEquals across scrolls.
+            let pn = deferRasterNodes s.Nodes
             s.PreparedNodes <- Some pn
             pn
 
 /// A standalone, unzoomed viewport translated by the requested scroll.
 let resolveScroll (scrollX: float) (scrollY: float) (scrollable: ScrollableCmds) =
-    let m = R.Matrix3x2.translate (-scrollX) (-scrollY)
-    let inline prep list = if scrollable.HasImages then prepareRasterImages m list else list
+    let inline prep list = if scrollable.HasImages then deferRasterImages list else list
     match scrollable.Patch with
     | Some p ->
         let patchCmds = resolveNodes scrollX scrollY p.PatchNodes |> prep

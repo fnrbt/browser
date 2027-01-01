@@ -7,6 +7,98 @@
 module Browser.FontCache
 
 open System.Collections.Generic
+open System.Runtime.InteropServices
+
+/// Direct libfontconfig.so.1 P/Invoke bindings matching `fc-match --format=%{file}\n%{family}`.
+module private FcNative =
+    [<Literal>]
+    let private FcMatchPattern = 0
+    [<Literal>]
+    let private FcResultMatch = 0
+
+    [<DllImport("libfontconfig.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern nativeint FcInitLoadConfigAndFonts()
+
+    [<DllImport("libfontconfig.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern nativeint FcNameParse([<MarshalAs(UnmanagedType.LPUTF8Str)>] string name)
+
+    [<DllImport("libfontconfig.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern int FcConfigSubstitute(nativeint config, nativeint p, int kind)
+
+    [<DllImport("libfontconfig.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern void FcDefaultSubstitute(nativeint p)
+
+    [<DllImport("libfontconfig.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern nativeint FcFontMatch(nativeint config, nativeint p, int& result)
+
+    [<DllImport("libfontconfig.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern int FcPatternGetString(nativeint p, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string objName, int n, nativeint& s)
+
+    [<DllImport("libfontconfig.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern void FcPatternDestroy(nativeint p)
+
+    let private nativeLock = obj ()
+    let mutable private nativeDisabled = false
+    let private config = lazy (FcInitLoadConfigAndFonts ())
+
+    let tryMatchOutput (spec: string) : string option =
+        if nativeDisabled then None
+        else
+            try
+                lock nativeLock (fun () ->
+                    if nativeDisabled then None
+                    else
+                        let cfg = config.Value
+                        if cfg = 0n then
+                            nativeDisabled <- true
+                            None
+                        else
+                            let pat = FcNameParse(spec)
+                            if pat = 0n then None
+                            else
+                                try
+                                    FcConfigSubstitute(cfg, pat, FcMatchPattern) |> ignore
+                                    FcDefaultSubstitute(pat)
+                                    let mutable result = 0
+                                    let matched = FcFontMatch(cfg, pat, &result)
+                                    if matched = 0n then None
+                                    else
+                                        try
+                                            if result <> FcResultMatch then None
+                                            else
+                                                let mutable strPtr = 0n
+                                                let file =
+                                                    if FcPatternGetString(matched, "file", 0, &strPtr) = FcResultMatch && strPtr <> 0n then
+                                                        let s = Marshal.PtrToStringUTF8(strPtr)
+                                                        if isNull s then "" else s
+                                                    else ""
+                                                let families = ResizeArray<string>()
+                                                let mutable idx = 0
+                                                let mutable more = true
+                                                while more do
+                                                    let mutable famPtr = 0n
+                                                    if FcPatternGetString(matched, "family", idx, &famPtr) = FcResultMatch && famPtr <> 0n then
+                                                        let f = Marshal.PtrToStringUTF8(famPtr)
+                                                        if not (isNull f) then families.Add(f)
+                                                        idx <- idx + 1
+                                                    else
+                                                        more <- false
+                                                let famStr =
+                                                    if families.Count = 0 then ""
+                                                    elif families.Count = 1 then families.[0]
+                                                    else System.String.Join(",", families)
+                                                Some (file + "\n" + famStr)
+                                        finally
+                                            FcPatternDestroy(matched)
+                                finally
+                                    FcPatternDestroy(pat))
+            with
+            | :? System.DllNotFoundException
+            | :? System.EntryPointNotFoundException
+            | :? System.TypeLoadException ->
+                nativeDisabled <- true
+                None
+            | _ -> None
 
 type private Entry = {
     Bytes: byte[]
@@ -333,11 +425,26 @@ let systemMatches (specs: string[]) : Browser.Fonts.SystemMatch[] =
                              if not (matches.ContainsKey keys.[i]) && seen.Add(keys.[i]) then yield i |]
         if missing.Length = 1 then
             let i = missing.[0]
-            recordMatch specs.[i] keys.[i] (fcMatchOutput specs.[i]) |> ignore
+            let output =
+                match FcNative.tryMatchOutput specs.[i] with
+                | Some s -> s
+                | None -> fcMatchOutput specs.[i]
+            recordMatch specs.[i] keys.[i] output |> ignore
         elif missing.Length > 1 then
-            let outputs = Array.zeroCreate missing.Length
-            System.Threading.Tasks.Parallel.For(0, missing.Length, probeOptions, fun j ->
-                outputs.[j] <- fcMatchOutput specs.[missing.[j]]) |> ignore
+            let outputs = Array.zeroCreate<string> missing.Length
+            let fallbacks = ResizeArray<int>()
+            for j = 0 to missing.Length - 1 do
+                match FcNative.tryMatchOutput specs.[missing.[j]] with
+                | Some s -> outputs.[j] <- s
+                | None -> fallbacks.Add j
+            if fallbacks.Count = 1 then
+                let j = fallbacks.[0]
+                outputs.[j] <- fcMatchOutput specs.[missing.[j]]
+            elif fallbacks.Count > 1 then
+                let fbArr = fallbacks.ToArray()
+                System.Threading.Tasks.Parallel.For(0, fbArr.Length, probeOptions, fun k ->
+                    let j = fbArr.[k]
+                    outputs.[j] <- fcMatchOutput specs.[missing.[j]]) |> ignore
             for j = 0 to missing.Length - 1 do
                 let i = missing.[j]
                 recordMatch specs.[i] keys.[i] outputs.[j] |> ignore
