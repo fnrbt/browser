@@ -173,7 +173,7 @@
           StandardOutputImportance="low" />
   </Target>
   <Target Name="AppReadyToRunCompileComposite" Condition="'$(AppReadyToRun)' == 'true' And '$(AppReadyToRunComposite)' == 'true' And '@(AppReadyToRunCompositeInput)' != ''"
-          Inputs="@(AppReadyToRunCompositeInput)" Outputs="$(IntermediateOutputPath)readytorun-composite/App.r2r.bin;@(AppReadyToRunCompositeInput->'$(IntermediateOutputPath)readytorun-composite/%(Filename)%(Extension)')">
+          Inputs="@(AppReadyToRunCompositeInput);@(AppReadyToRunCompositeReference)" Outputs="$(IntermediateOutputPath)readytorun-composite/App.r2r.bin;@(AppReadyToRunCompositeInput->'$(IntermediateOutputPath)readytorun-composite/%(Filename)%(Extension)')">
     <Error Condition="!Exists('$(AppCrossgen2)')" Text="crossgen2 not found at $(AppCrossgen2) (restore downloads it; -p:AppReadyToRun=false builds without it)" />
     <RemoveDir Directories="$(IntermediateOutputPath)readytorun-composite-in" />
     <MakeDir Directories="$(IntermediateOutputPath)readytorun-composite-in;$(IntermediateOutputPath)readytorun-composite" />

@@ -252,6 +252,7 @@ module private DocumentRuntime =
         TotalH: float
         Background: DrawOp.Color
         HasTimeAnim: bool
+        HasScrollAnim: bool
         AnimNow: float
         AnimOverrides: Map<MutableDom.NodeId, Style.Style>
         CssAnimRemainingMs: float
@@ -1204,62 +1205,66 @@ module private DocumentRuntime =
                                         if resolvedKeyframeCache.Count < 4096 then
                                             resolvedKeyframeCache.[(box.nodeId, spec.Name)] <- (rawFrames, box.computed, width, height, rootFontSize, rootLineHeight, animProps, resolvedKfs)
                                         animProps, resolvedKfs
-                                let startTime =
+                                let isNoOp = resolvedKfs |> List.forall (fun (_, s) -> s = currentBase)
+                                if not isNoOp then
+                                    let startTime =
+                                        match spec.Timeline with
+                                        | Style.TimelineAuto | Style.TimelineNone ->
+                                            let perNode = Map.tryFind box.nodeId animStartTimes |> Option.defaultValue Map.empty
+                                            match Map.tryFind spec.Name perNode with
+                                            | Some st -> st
+                                            | None ->
+                                                animStartTimes <- Map.add box.nodeId (Map.add spec.Name now perNode) animStartTimes
+                                                now
+                                        | _ -> 0.0
+                                    let activeAnim : Transition.ActiveAnimation =
+                                        { NodeId = box.nodeId
+                                          AnimationName = spec.Name
+                                          Keyframes = resolvedKfs
+                                          BaseStyle = currentBase
+                                          RequiresLayout = false
+                                          Duration = spec.Duration
+                                          Delay = spec.Delay
+                                          Timing = spec.Timing
+                                          IterationCount = spec.IterationCount
+                                          Direction = spec.Direction
+                                          FillMode = spec.FillMode
+                                          StartTime = startTime
+                                          Timeline = spec.Timeline
+                                          RangeStart = spec.RangeStart
+                                          RangeEnd = spec.RangeEnd
+                                          ElementTop = ay
+                                          ElementHeight = box.height
+                                          AnimatedProps = animProps }
                                     match spec.Timeline with
                                     | Style.TimelineAuto | Style.TimelineNone ->
-                                        let perNode = Map.tryFind box.nodeId animStartTimes |> Option.defaultValue Map.empty
-                                        match Map.tryFind spec.Name perNode with
-                                        | Some st -> st
-                                        | None ->
-                                            animStartTimes <- Map.add box.nodeId (Map.add spec.Name now perNode) animStartTimes
-                                            now
-                                    | _ -> 0.0
-                                let activeAnim : Transition.ActiveAnimation =
-                                    { NodeId = box.nodeId
-                                      AnimationName = spec.Name
-                                      Keyframes = resolvedKfs
-                                      BaseStyle = currentBase
-                                      RequiresLayout = false
-                                      Duration = spec.Duration
-                                      Delay = spec.Delay
-                                      Timing = spec.Timing
-                                      IterationCount = spec.IterationCount
-                                      Direction = spec.Direction
-                                      FillMode = spec.FillMode
-                                      StartTime = startTime
-                                      Timeline = spec.Timeline
-                                      RangeStart = spec.RangeStart
-                                      RangeEnd = spec.RangeEnd
-                                      ElementTop = ay
-                                      ElementHeight = box.height
-                                      AnimatedProps = animProps }
-                                match spec.Timeline with
-                                | Style.TimelineAuto | Style.TimelineNone ->
-                                    match Transition.animateStyle activeAnim now with
-                                    | Some s ->
-                                        currentBase <- s
-                                        updated <- true
-                                    | None -> ()
-                                    let stillRunning =
-                                        match spec.IterationCount with
-                                        | None -> spec.Duration > 0.0
-                                        | Some count ->
-                                            let totalDur = spec.Duration * count + spec.Delay
-                                            let elapsed = now - startTime
-                                            if spec.Duration > 0.0 && elapsed < totalDur then
-                                                if totalDur <= 2000.0 then
-                                                    let rem = totalDur - elapsed
-                                                    if rem > finiteAnimRemainingMs then finiteAnimRemainingMs <- rem
-                                                true
-                                            else false
-                                    if stillRunning then hasTimeAnim <- true
-                                | _ ->
-                                    hasScrollAnim <- true
-                                    match Transition.scrollProgress activeAnim scrollCtx with
-                                    | Some p ->
-                                        currentBase <- Transition.scrollAnimatedStyle activeAnim p
-                                        updated <- true
-                                    | None -> ()
+                                        match Transition.animateStyle activeAnim now with
+                                        | Some s when s <> currentBase ->
+                                            currentBase <- s
+                                            updated <- true
+                                        | _ -> ()
+                                        let stillRunning =
+                                            match spec.IterationCount with
+                                            | None -> spec.Duration > 0.0
+                                            | Some count ->
+                                                let totalDur = spec.Duration * count + spec.Delay
+                                                let elapsed = now - startTime
+                                                if spec.Duration > 0.0 && elapsed < totalDur then
+                                                    if totalDur <= 2000.0 then
+                                                        let rem = totalDur - elapsed
+                                                        if rem > finiteAnimRemainingMs then finiteAnimRemainingMs <- rem
+                                                    true
+                                                else false
+                                        if stillRunning then hasTimeAnim <- true
+                                    | _ ->
+                                        hasScrollAnim <- true
+                                        match Transition.scrollProgress activeAnim scrollCtx with
+                                        | Some p ->
+                                            let s = Transition.scrollAnimatedStyle activeAnim p
+                                            if s <> currentBase then
+                                                currentBase <- s
+                                                updated <- true
+                                        | None -> ()
                             | _ -> ()
                         if updated then
                             overrides <- Map.add box.nodeId currentBase overrides
@@ -1279,6 +1284,108 @@ module private DocumentRuntime =
             bumpPaintEpoch ()
             VmDocument.invalidateFontLayout doc
         changed
+
+    let private prefetchDocumentSystemFonts (doc: VmDocument.Document) =
+        let mutable needSerif = false
+        let mutable needMono = false
+        let mutable needUiSans = false
+        let mutable needUiMono = false
+        let mutable needBold = false
+        let mutable needItalic = false
+        let stack = System.Collections.Generic.Stack<CssParser.StyleSheetItem list>()
+        stack.Push(doc.Sheet)
+        while stack.Count > 0 do
+            let items = stack.Pop()
+            for item in items do
+                match item with
+                | CssParser.NormalRule r ->
+                    for d in r.Declarations do
+                        let p = d.Property.ToLowerInvariant()
+                        if p = "font-family" || p = "font" then
+                            let mutable valCur = d.Value
+                            let mutable unwrap = true
+                            while unwrap do
+                                match valCur with
+                                | CssParser.WithUrlBase (_, inner) -> valCur <- inner
+                                | _ -> unwrap <- false
+                            match valCur with
+                            | CssParser.Keyword kw ->
+                                let lo = kw.ToLowerInvariant()
+                                if lo.Contains("ui-sans-serif") then needUiSans <- true
+                                if lo.Contains("ui-monospace") then needUiMono <- true
+                                if lo.Contains("monospace") then needMono <- true
+                                if lo.Contains("serif") then
+                                    let mutable idx = lo.IndexOf("serif")
+                                    while idx >= 0 do
+                                        if idx < 5 || lo.Substring(idx - 5, 5) <> "sans-" then needSerif <- true
+                                        idx <- lo.IndexOf("serif", idx + 5)
+                                if p = "font" then
+                                    if lo.Contains("bold") || lo.Contains("600") || lo.Contains("700") || lo.Contains("800") || lo.Contains("900") then needBold <- true
+                                    if lo.Contains("italic") || lo.Contains("oblique") then needItalic <- true
+                            | CssParser.Unresolved cvs ->
+                                for cv in cvs do
+                                    let s =
+                                        match cv with
+                                        | CssParser.CvIdent name -> name
+                                        | CssParser.CvString name -> name
+                                        | _ -> null
+                                    if not (isNull s) && s.Length > 0 then
+                                        let lo = s.ToLowerInvariant()
+                                        if lo.Contains("ui-sans-serif") then needUiSans <- true
+                                        if lo.Contains("ui-monospace") then needUiMono <- true
+                                        if lo.Contains("monospace") then needMono <- true
+                                        if lo.Contains("serif") then
+                                            let mutable idx = lo.IndexOf("serif")
+                                            while idx >= 0 do
+                                                if idx < 5 || lo.Substring(idx - 5, 5) <> "sans-" then needSerif <- true
+                                                idx <- lo.IndexOf("serif", idx + 5)
+                            | _ -> ()
+                        elif p = "font-weight" then
+                            match d.Value with
+                            | CssParser.Keyword kw ->
+                                let lo = kw.ToLowerInvariant()
+                                if lo = "bold" || lo = "bolder" || lo = "600" || lo = "700" || lo = "800" || lo = "900" then needBold <- true
+                            | _ -> ()
+                        elif p = "font-style" then
+                            match d.Value with
+                            | CssParser.Keyword kw ->
+                                let lo = kw.ToLowerInvariant()
+                                if lo.Contains("italic") || lo.Contains("oblique") then needItalic <- true
+                            | _ -> ()
+                | CssParser.MediaRule m -> stack.Push(m.Items)
+                | CssParser.SupportsRule s -> stack.Push(s.Items)
+                | CssParser.LayerRule l -> stack.Push(l.Items)
+                | CssParser.ContainerRule c -> stack.Push(c.Items)
+                | CssParser.ScopeRule s -> stack.Push(s.Items)
+                | _ -> ()
+        for KeyValue(_, node) in doc.Nodes do
+            match node.kind with
+            | MutableDom.ElementNode (tag, _, _, _) ->
+                match tag with
+                | "b" | "strong" | "th" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" -> needBold <- true
+                | "i" | "em" | "cite" | "var" -> needItalic <- true
+                | "code" | "pre" | "kbd" | "samp" | "tt" -> needMono <- true
+                | _ -> ()
+            | _ -> ()
+        // Always keep sans-serif 400 + 700 when nextId > 2048.
+        Fonts.resolvedFace [ "DejaVu Sans"; "sans-serif" ] 400 false |> ignore
+        Fonts.resolvedFace [ "sans-serif" ] 700 false |> ignore
+        if needUiSans then
+            Fonts.resolvedFace [ "ui-sans-serif" ] 400 false |> ignore
+            if needBold then Fonts.resolvedFace [ "ui-sans-serif" ] 700 false |> ignore
+        if needUiMono then
+            Fonts.resolvedFace [ "ui-monospace" ] 400 false |> ignore
+        if needMono then
+            Fonts.resolvedFace [ "monospace"; "Times" ] 400 false |> ignore
+            if needBold then Fonts.resolvedFace [ "monospace"; "sans-serif"; "serif" ] 700 false |> ignore
+            if needItalic then Fonts.resolvedFace [ "monospace"; "sans-serif"; "serif" ] 400 true |> ignore
+        if needSerif then
+            Fonts.resolvedFace [ "serif" ] 400 false |> ignore
+            if needBold then Fonts.resolvedFace [ "serif" ] 700 false |> ignore
+            if needItalic then Fonts.resolvedFace [ "serif" ] 400 true |> ignore
+        if needItalic then
+            Fonts.resolvedFace [ "sans-serif" ] 400 true |> ignore
+            if needBold then Fonts.resolvedFace [ "sans-serif" ] 700 true |> ignore
 
     let layoutForFrame (doc: VmDocument.Document) =
         // Resize callbacks can change the title or stylesheet before this frame
@@ -1301,20 +1408,12 @@ module private DocumentRuntime =
         | _ ->
             // A font generation change between the wide and narrow passes loses
             // text preparation and resolved styles. On large system-font pages,
-            // queue the common stacks before the probe, in one host batch.
-            // nextId estimates tree size without a traversal; it only controls
-            // prefetch. The probe still settles any other faces it discovers.
+            // queue only the referenced generic stacks/variants before the probe,
+            // in one host batch. nextId estimates tree size without a traversal;
+            // it only controls prefetch. The probe still settles any other faces it discovers.
             if doc.Cache.Entries.Count = 0 && doc.Factory.nextId > 2048
                && not doc.PendingFonts then
-                let families = [ "monospace"; "sans-serif"; "serif" ]
-                Fonts.resolvedFace [ "DejaVu Sans"; "sans-serif" ] 400 false |> ignore
-                Fonts.resolvedFace [ "monospace"; "Times" ] 400 false |> ignore
-                Fonts.resolvedFace [ "ui-sans-serif" ] 400 false |> ignore
-                Fonts.resolvedFace [ "ui-sans-serif" ] 700 false |> ignore
-                Fonts.resolvedFace [ "ui-monospace" ] 400 false |> ignore
-                Fonts.resolvedFace families 700 false |> ignore
-                Fonts.resolvedFace families 400 true |> ignore
-                Fonts.resolvedFace families 700 true |> ignore
+                prefetchDocumentSystemFonts doc
                 if Fonts.hasPending doc.Fonts then settleProbeFonts doc |> ignore
             mark 8
             VmDocument.layoutWithFontSettlement settleProbeFonts doc doc.ViewWidth doc.ViewHeight
@@ -1359,9 +1458,9 @@ module private DocumentRuntime =
         let waapiRem = Browser.DomBindings.Install.finiteAnimationRemainingMs ()
         let immediateHit =
             match baseUnchanged with
-            | Some prev when not prev.HasTimeAnim ->
+            | Some prev when not prev.HasTimeAnim && not prev.HasScrollAnim ->
                 Some (prev.TotalW, prev.TotalH, prev.Background, waapiRem)
-            | Some prev when prev.HasTimeAnim && perfNowMs () = prev.AnimNow ->
+            | Some prev when prev.HasTimeAnim && not prev.HasScrollAnim && perfNowMs () = prev.AnimNow ->
                 Some (prev.TotalW, prev.TotalH, prev.Background, max prev.CssAnimRemainingMs waapiRem)
             | _ -> None
         match immediateHit with
@@ -1415,8 +1514,7 @@ module private DocumentRuntime =
             let animUnchangedHit =
                 match baseUnchanged with
                 | Some prev
-                    when prev.HasTimeAnim
-                         && not hasScrollAnim
+                    when (prev.HasTimeAnim || prev.HasScrollAnim)
                          && prev.TotalW = totalW && prev.TotalH = totalH
                          && prev.Background = background
                          && (obj.ReferenceEquals(animOverrides, prev.AnimOverrides)
@@ -1428,6 +1526,7 @@ module private DocumentRuntime =
                 lastFramePaint <-
                     Some { prev with
                              HasTimeAnim = hasTimeAnim
+                             HasScrollAnim = hasScrollAnim
                              AnimNow = animNow
                              AnimOverrides = animOverrides
                              CssAnimRemainingMs = cssAnimRemainingMs }
@@ -1448,7 +1547,7 @@ module private DocumentRuntime =
             let oldTextNodes = Paint.selectionTextNodes
             let oldTextOffsets = Paint.selectionTextOffsets
             let oldStyleOverrides = Paint.styleOverrides
-            let mutable scrollDepBg = hasScrollAnim
+            let mutable scrollDepBg = false
             let preReady =
                 doc.ReadyState = "complete"
                 && doc.PendingImages.IsEmpty
@@ -1568,6 +1667,7 @@ module private DocumentRuntime =
                            TotalH = totalH
                            Background = background
                            HasTimeAnim = hasTimeAnim
+                           HasScrollAnim = hasScrollAnim
                            AnimNow = animNow
                            AnimOverrides = animOverrides
                            CssAnimRemainingMs = cssAnimRemainingMs }

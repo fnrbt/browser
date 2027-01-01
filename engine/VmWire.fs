@@ -645,6 +645,15 @@ let private writeGlyphData (writer: Writer) (ids: uint16[]) (positions: (float *
     if 4 + posBytes > writer.Limit - writer.Written then failwith "Wire payload exceeds limit"
     writeInt writer posCount
     let mutable pi = 0
+    let mutable lastPy = System.Double.NaN
+    let mutable lastB0 = 0uy
+    let mutable lastB1 = 0uy
+    let mutable lastB2 = 0uy
+    let mutable lastB3 = 0uy
+    let mutable lastB4 = 0uy
+    let mutable lastB5 = 0uy
+    let mutable lastB6 = 0uy
+    let mutable lastB7 = 0uy
     while pi < posCount do
         let buf = writer.Buffer
         let cursor = writer.Cursor
@@ -653,6 +662,17 @@ let private writeGlyphData (writer: Writer) (ids: uint16[]) (positions: (float *
             let (px, py) = positions.[pi]
             writeFloat writer px
             writeFloat writer py
+            if py <> 0.0 then
+                let by = System.BitConverter.DoubleToInt64Bits py
+                lastPy <- py
+                lastB0 <- byte (by &&& 255L)
+                lastB1 <- byte ((by >>> 8) &&& 255L)
+                lastB2 <- byte ((by >>> 16) &&& 255L)
+                lastB3 <- byte ((by >>> 24) &&& 255L)
+                lastB4 <- byte ((by >>> 32) &&& 255L)
+                lastB5 <- byte ((by >>> 40) &&& 255L)
+                lastB6 <- byte ((by >>> 48) &&& 255L)
+                lastB7 <- byte ((by >>> 56) &&& 255L)
             pi <- pi + 1
         else
             let mutable off = cursor
@@ -668,15 +688,37 @@ let private writeGlyphData (writer: Writer) (ids: uint16[]) (positions: (float *
                 buf.[off + 5] <- byte ((bx >>> 40) &&& 255L)
                 buf.[off + 6] <- byte ((bx >>> 48) &&& 255L)
                 buf.[off + 7] <- byte ((bx >>> 56) &&& 255L)
-                let by = System.BitConverter.DoubleToInt64Bits py
-                buf.[off + 8] <- byte (by &&& 255L)
-                buf.[off + 9] <- byte ((by >>> 8) &&& 255L)
-                buf.[off + 10] <- byte ((by >>> 16) &&& 255L)
-                buf.[off + 11] <- byte ((by >>> 24) &&& 255L)
-                buf.[off + 12] <- byte ((by >>> 32) &&& 255L)
-                buf.[off + 13] <- byte ((by >>> 40) &&& 255L)
-                buf.[off + 14] <- byte ((by >>> 48) &&& 255L)
-                buf.[off + 15] <- byte ((by >>> 56) &&& 255L)
+                if py <> 0.0 && py = lastPy then
+                    buf.[off + 8] <- lastB0
+                    buf.[off + 9] <- lastB1
+                    buf.[off + 10] <- lastB2
+                    buf.[off + 11] <- lastB3
+                    buf.[off + 12] <- lastB4
+                    buf.[off + 13] <- lastB5
+                    buf.[off + 14] <- lastB6
+                    buf.[off + 15] <- lastB7
+                else
+                    let by = System.BitConverter.DoubleToInt64Bits py
+                    let b0 = byte (by &&& 255L)
+                    let b1 = byte ((by >>> 8) &&& 255L)
+                    let b2 = byte ((by >>> 16) &&& 255L)
+                    let b3 = byte ((by >>> 24) &&& 255L)
+                    let b4 = byte ((by >>> 32) &&& 255L)
+                    let b5 = byte ((by >>> 40) &&& 255L)
+                    let b6 = byte ((by >>> 48) &&& 255L)
+                    let b7 = byte ((by >>> 56) &&& 255L)
+                    if py <> 0.0 then
+                        lastPy <- py
+                        lastB0 <- b0; lastB1 <- b1; lastB2 <- b2; lastB3 <- b3
+                        lastB4 <- b4; lastB5 <- b5; lastB6 <- b6; lastB7 <- b7
+                    buf.[off + 8] <- b0
+                    buf.[off + 9] <- b1
+                    buf.[off + 10] <- b2
+                    buf.[off + 11] <- b3
+                    buf.[off + 12] <- b4
+                    buf.[off + 13] <- b5
+                    buf.[off + 14] <- b6
+                    buf.[off + 15] <- b7
                 off <- off + 16
                 pi <- pi + 1
             writer.Cursor <- off
@@ -699,19 +741,79 @@ let private readGlyphData reader =
     let italic = readBool reader
     ids, positions, face, size, weight, italic
 
+let inline private putFloatBuf (buf: byte[]) (off: int) (value: float) =
+    let bits = System.BitConverter.DoubleToInt64Bits value
+    buf.[off] <- byte (bits &&& 255L)
+    buf.[off + 1] <- byte ((bits >>> 8) &&& 255L)
+    buf.[off + 2] <- byte ((bits >>> 16) &&& 255L)
+    buf.[off + 3] <- byte ((bits >>> 24) &&& 255L)
+    buf.[off + 4] <- byte ((bits >>> 32) &&& 255L)
+    buf.[off + 5] <- byte ((bits >>> 40) &&& 255L)
+    buf.[off + 6] <- byte ((bits >>> 48) &&& 255L)
+    buf.[off + 7] <- byte ((bits >>> 56) &&& 255L)
+
 let rec private writeOp (writer: Writer) imageHandle op =
     match op with
-    | Save -> writer.Byte 0
-    | Restore -> writer.Byte 1
+    | Save ->
+        let cur = writer.Cursor
+        let buf = writer.Buffer
+        if writer.Written < writer.Limit && cur < buf.Length then
+            buf.[cur] <- 0uy
+            writer.Cursor <- cur + 1
+            writer.Written <- writer.Written + 1
+        else
+            writer.Byte 0
+    | Restore ->
+        let cur = writer.Cursor
+        let buf = writer.Buffer
+        if writer.Written < writer.Limit && cur < buf.Length then
+            buf.[cur] <- 1uy
+            writer.Cursor <- cur + 1
+            writer.Written <- writer.Written + 1
+        else
+            writer.Byte 1
     | Translate(x, y) -> writer.Byte 2; writeFloat writer x; writeFloat writer y
     | Rotate degrees -> writer.Byte 3; writeFloat writer degrees
     | Scale(x, y) -> writer.Byte 4; writeFloat writer x; writeFloat writer y
     | Skew(x, y) -> writer.Byte 5; writeFloat writer x; writeFloat writer y
     | ConcatMatrix(a, b, c, d, e, g) ->
         writer.Byte 6; writeFloat writer a; writeFloat writer b; writeFloat writer c; writeFloat writer d; writeFloat writer e; writeFloat writer g
-    | SetFillColor c -> writer.Byte 7; writeColor writer c
-    | SetStrokeColor c -> writer.Byte 8; writeColor writer c
-    | SetLineWidth width -> writer.Byte 9; writeFloat writer width
+    | SetFillColor c ->
+        let cur = writer.Cursor
+        let buf = writer.Buffer
+        if 5 <= writer.Limit - writer.Written && buf.Length - cur >= 5 then
+            buf.[cur] <- 7uy
+            buf.[cur + 1] <- c.R
+            buf.[cur + 2] <- c.G
+            buf.[cur + 3] <- c.B
+            buf.[cur + 4] <- c.A
+            writer.Cursor <- cur + 5
+            writer.Written <- writer.Written + 5
+        else
+            writer.Byte 7; writeColor writer c
+    | SetStrokeColor c ->
+        let cur = writer.Cursor
+        let buf = writer.Buffer
+        if 5 <= writer.Limit - writer.Written && buf.Length - cur >= 5 then
+            buf.[cur] <- 8uy
+            buf.[cur + 1] <- c.R
+            buf.[cur + 2] <- c.G
+            buf.[cur + 3] <- c.B
+            buf.[cur + 4] <- c.A
+            writer.Cursor <- cur + 5
+            writer.Written <- writer.Written + 5
+        else
+            writer.Byte 8; writeColor writer c
+    | SetLineWidth width ->
+        let cur = writer.Cursor
+        let buf = writer.Buffer
+        if 9 <= writer.Limit - writer.Written && buf.Length - cur >= 9 then
+            buf.[cur] <- 9uy
+            putFloatBuf buf (cur + 1) width
+            writer.Cursor <- cur + 9
+            writer.Written <- writer.Written + 9
+        else
+            writer.Byte 9; writeFloat writer width
     | SetStrokeCap cap -> writer.Byte 10; writeString writer cap
     | SetStrokeJoin join -> writer.Byte 11; writeString writer join
     | SetStrokeDashArray(pattern, offset) ->
@@ -726,7 +828,19 @@ let rec private writeOp (writer: Writer) imageHandle op =
     | SaveClip(x, y, w, h) -> writer.Byte 14; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h
     | SaveClipPath path -> writer.Byte 15; writeString writer path
     | RestoreClip -> writer.Byte 16
-    | FillRect(x, y, w, h) -> writer.Byte 17; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h
+    | FillRect(x, y, w, h) ->
+        let cur = writer.Cursor
+        let buf = writer.Buffer
+        if 33 <= writer.Limit - writer.Written && buf.Length - cur >= 33 then
+            buf.[cur] <- 17uy
+            putFloatBuf buf (cur + 1) x
+            putFloatBuf buf (cur + 9) y
+            putFloatBuf buf (cur + 17) w
+            putFloatBuf buf (cur + 25) h
+            writer.Cursor <- cur + 33
+            writer.Written <- writer.Written + 33
+        else
+            writer.Byte 17; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h
     | StrokeRect(x, y, w, h) -> writer.Byte 18; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h
     | FillRoundRect(x, y, w, h, radius) ->
         writer.Byte 19; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h; writeFloat writer radius
@@ -736,7 +850,19 @@ let rec private writeOp (writer: Writer) imageHandle op =
     | StrokeRoundRect(x, y, w, h, radius) ->
         writer.Byte 21; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h; writeFloat writer radius
     | DrawLine(x1, y1, x2, y2, style) ->
-        writer.Byte 22; writeFloat writer x1; writeFloat writer y1; writeFloat writer x2; writeFloat writer y2; writeStyle writer style
+        let cur = writer.Cursor
+        let buf = writer.Buffer
+        if 34 <= writer.Limit - writer.Written && buf.Length - cur >= 34 then
+            buf.[cur] <- 22uy
+            putFloatBuf buf (cur + 1) x1
+            putFloatBuf buf (cur + 9) y1
+            putFloatBuf buf (cur + 17) x2
+            putFloatBuf buf (cur + 25) y2
+            buf.[cur + 33] <- (match style with Solid -> 0uy | Dashed -> 1uy | Dotted -> 2uy | Double -> 3uy | Wavy -> 4uy)
+            writer.Cursor <- cur + 34
+            writer.Written <- writer.Written + 34
+        else
+            writer.Byte 22; writeFloat writer x1; writeFloat writer y1; writeFloat writer x2; writeFloat writer y2; writeStyle writer style
     | FillCircle(x, y, radius) -> writer.Byte 23; writeFloat writer x; writeFloat writer y; writeFloat writer radius
     | StrokeCircle(x, y, radius) -> writer.Byte 24; writeFloat writer x; writeFloat writer y; writeFloat writer radius
     | FillEllipse(cx, cy, rx, ry) -> writer.Byte 25; writeFloat writer cx; writeFloat writer cy; writeFloat writer rx; writeFloat writer ry

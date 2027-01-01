@@ -137,7 +137,7 @@ let faceForPath (path: string) : int option =
         let handle =
             try
                 let bytes = System.IO.File.ReadAllBytes path
-                let font = Rbt.Renderer.Text.loadFontFile path
+                let font = Rbt.Renderer.Text.loadFont bytes
                 if Rbt.Renderer.Text.isBitmapFont font then None
                 else Some (addWithKind true bytes font)
             with ex ->

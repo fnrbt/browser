@@ -146,7 +146,7 @@ let private toGradientStops (opacity: float) (stops: (float * DrawOp.Color) list
 // SVG path cache
 // ============================================================================
 
-let private pathCache = System.Collections.Generic.Dictionary<string, R.PathSeg list * (float * float * float * float) option>()
+let private pathCache = System.Collections.Generic.Dictionary<string, R.PathSeg list * (float * float * float * float) option voption>()
 let private pathCacheMaxEntries = 1024
 
 let private computePathBounds (segs: R.PathSeg list) : (float * float * float * float) option =
@@ -191,17 +191,118 @@ let private computePathBounds (segs: R.PathSeg list) : (float * float * float * 
 
 let private parseSvgPathWithBounds (data: string) : R.PathSeg list * (float * float * float * float) option =
     match pathCache.TryGetValue(data) with
-    | true, cached -> cached
+    | true, (segs, ValueSome bounds) -> (segs, bounds)
+    | true, (segs, ValueNone) ->
+        let bounds = computePathBounds segs
+        pathCache.[data] <- (segs, ValueSome bounds)
+        (segs, bounds)
     | _ ->
         if pathCache.Count >= pathCacheMaxEntries then
             pathCache.Clear()
         let segs = Rbt.Renderer.SvgPath.parse data
-        let entry = (segs, computePathBounds segs)
-        pathCache.[data] <- entry
-        entry
+        let bounds = computePathBounds segs
+        pathCache.[data] <- (segs, ValueSome bounds)
+        (segs, bounds)
 
 let private parseSvgPath (data: string) : R.PathSeg list =
-    fst (parseSvgPathWithBounds data)
+    match pathCache.TryGetValue(data) with
+    | true, (segs, _) -> segs
+    | _ ->
+        if pathCache.Count >= pathCacheMaxEntries then
+            pathCache.Clear()
+        let segs = Rbt.Renderer.SvgPath.parse data
+        pathCache.[data] <- (segs, ValueNone)
+        segs
+
+let private tryConstantStopColor (stops: R.GradientStop list) : R.Color voption =
+    match stops with
+    | [] -> ValueNone
+    | first :: rest ->
+        let c = first.StopColor
+        let mutable same = true
+        let mutable cur = rest
+        while same && not cur.IsEmpty do
+            if cur.Head.StopColor <> c then same <- false
+            cur <- cur.Tail
+        if same then ValueSome c else ValueNone
+
+let private extractMaskBounds (maskCmds: Rbt.Renderer.Cmd list) : (float * float * float * float) option =
+    let mutable hasBounds = false
+    let mutable ok = not maskCmds.IsEmpty
+    let mutable minX = System.Double.PositiveInfinity
+    let mutable minY = System.Double.PositiveInfinity
+    let mutable maxX = System.Double.NegativeInfinity
+    let mutable maxY = System.Double.NegativeInfinity
+    let unionRect x y w h =
+        let x1 = x + w
+        let y1 = y + h
+        let lx = min x x1
+        let rx = max x x1
+        let ty = min y y1
+        let by = max y y1
+        if not hasBounds then
+            hasBounds <- true
+            minX <- lx; maxX <- rx
+            minY <- ty; maxY <- by
+        else
+            if lx < minX then minX <- lx
+            if rx > maxX then maxX <- rx
+            if ty < minY then minY <- ty
+            if by > maxY then maxY <- by
+    let unionBox (m: R.Matrix3x2) (b0: float) (b1: float) (b2: float) (b3: float) =
+        if m = R.Matrix3x2.identity then
+            unionRect b0 b1 (b2 - b0) (b3 - b1)
+        else
+            let x0 = m.M11 * b0 + m.M21 * b1 + m.DX
+            let y0 = m.M12 * b0 + m.M22 * b1 + m.DY
+            let x1 = m.M11 * b2 + m.M21 * b1 + m.DX
+            let y1 = m.M12 * b2 + m.M22 * b1 + m.DY
+            let x2 = m.M11 * b2 + m.M21 * b3 + m.DX
+            let y2 = m.M12 * b2 + m.M22 * b3 + m.DY
+            let x3 = m.M11 * b0 + m.M21 * b3 + m.DX
+            let y3 = m.M12 * b0 + m.M22 * b3 + m.DY
+            let lx = min (min x0 x1) (min x2 x3)
+            let rx = max (max x0 x1) (max x2 x3)
+            let ty = min (min y0 y1) (min y2 y3)
+            let by = max (max y0 y1) (max y2 y3)
+            unionRect lx ty (rx - lx) (by - ty)
+    let rec walk (m: R.Matrix3x2) (cmds: Rbt.Renderer.Cmd list) =
+        for cmd in cmds do
+            if ok then
+                match cmd with
+                | Rbt.Renderer.Cmd.FillRect(r, _) ->
+                    let x = float r.Pos.X
+                    let y = float r.Pos.Y
+                    let w = float r.Size.X
+                    let h = float r.Size.Y
+                    unionBox m x y (x + w) (y + h)
+                | Rbt.Renderer.Cmd.FillRoundedRect(r, _, _) ->
+                    let x = float r.Pos.X
+                    let y = float r.Pos.Y
+                    let w = float r.Size.X
+                    let h = float r.Size.Y
+                    unionBox m x y (x + w) (y + h)
+                | Rbt.Renderer.Cmd.FillPath(segs, _, _) ->
+                    match computePathBounds segs with
+                    | Some (b0, b1, b2, b3) -> unionBox m b0 b1 b2 b3
+                    | None -> ()
+                | Rbt.Renderer.Cmd.DrawImage(_, _, dst, _) ->
+                    let x = float dst.Pos.X
+                    let y = float dst.Pos.Y
+                    let w = float dst.Size.X
+                    let h = float dst.Size.Y
+                    unionBox m x y (x + w) (y + h)
+                | Rbt.Renderer.Cmd.Group(gm, _, children) ->
+                    walk (R.Matrix3x2.multiply gm m) children
+                | Rbt.Renderer.Cmd.Clip(_, _, children) ->
+                    walk m children
+                | _ -> ok <- false
+    walk R.Matrix3x2.identity maskCmds
+    if ok && hasBounds && System.Double.IsFinite minX && System.Double.IsFinite minY
+       && System.Double.IsFinite maxX && System.Double.IsFinite maxY
+       && maxX > minX && maxY > minY then
+        Some (minX, minY, maxX, maxY)
+    else None
 
 // ============================================================================
 // Fill rule conversion
@@ -944,7 +1045,19 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
         if state.Opacity <= 0.0 then ()
         else
             hasImages <- true
-            if state.Opacity < 1.0 then emit (Rbt.Renderer.Cmd.Filtered([ R.OpacityFilter state.Opacity ], [ cmd ]))
+            if state.Opacity < 1.0 then
+                let filtered = Rbt.Renderer.Cmd.Filtered([ R.OpacityFilter state.Opacity ], [ cmd ])
+                match cmd with
+                | Rbt.Renderer.Cmd.DrawImage(_, _, dst, _) when nonAxisAlignedDepth = 0 ->
+                    let bx = floor (float dst.Pos.X)
+                    let by = floor (float dst.Pos.Y)
+                    let bw = ceil (float dst.Pos.X + float dst.Size.X) - bx
+                    let bh = ceil (float dst.Pos.Y + float dst.Size.Y) - by
+                    if bw > 0.0 && bh > 0.0 then
+                        emit (Rbt.Renderer.Cmd.Clip(rectPath bx by bw bh, R.NonZero, [ filtered ]))
+                    else
+                        emit filtered
+                | _ -> emit filtered
             else emit cmd
 
     for op in ops do
@@ -1119,16 +1232,18 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
 
         | SaveMask maskOps ->
             let maskCmds = translateScrollableInner zoom maskOps |> resolveForComposition 0.0 0.0
+            let bounds = extractMaskBounds maskCmds
             stateShared <- true
-            push (MaskGroup (maskCmds, None, state, cmds))
+            push (MaskGroup (maskCmds, bounds, state, cmds))
 
         | SaveMaskLuminance maskOps ->
             let innerCmds = translateScrollableInner zoom maskOps |> resolveForComposition 0.0 0.0
+            let bounds = extractMaskBounds innerCmds
             let maskCmds =
                 if innerCmds.IsEmpty then []
                 else [ Rbt.Renderer.Cmd.Filtered([ R.Custom luminanceToAlphaPass ], innerCmds) ]
             stateShared <- true
-            push (MaskGroup (maskCmds, None, state, cmds))
+            push (MaskGroup (maskCmds, bounds, state, cmds))
 
         | DrawOp.FillRect(x, y, w, h) ->
             let color = applyOpacity state.Opacity state.FillColor
@@ -1470,72 +1585,80 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
 
         | FillRadialGradient(x, y, w, h, cx, cy, rx, ry, stops, radius, repeating) ->
             let spread = if repeating then R.Repeat else R.Pad
-            let clipPath = gradientFillPath x y w h radius
-            if rx > 0.0 && ry > 0.0 && abs (rx - ry) >= 0.01 && w > 0.0 && h > 0.0 then
-                let gw = min 256 (max 2 (int (ceil w)))
-                let gh = min 256 (max 2 (int (ceil h)))
-                let rawStops = toGradientStops state.Opacity stops
-                let gStops =
-                    match rawStops with
-                    | [] -> [||]
-                    | [s] -> [| s |]
-                    | first :: rest ->
-                        let mutable prev = first.Offset
-                        let mutable sorted = true
-                        let mutable count = 1
-                        let mutable cur = rest
-                        while not cur.IsEmpty do
-                            let h = cur.Head
-                            if h.Offset < prev then sorted <- false
-                            prev <- h.Offset
-                            count <- count + 1
-                            cur <- cur.Tail
-                        if sorted then
-                            let arr = Array.zeroCreate<R.GradientStop> count
-                            let mutable i = 0
-                            let mutable c = rawStops
-                            while not c.IsEmpty do
-                                arr.[i] <- c.Head
-                                i <- i + 1
-                                c <- c.Tail
-                            arr
+            let rawStops = toGradientStops state.Opacity stops
+            match tryConstantStopColor rawStops with
+            | ValueSome c ->
+                match radius with
+                | Some r when r > 0.0 ->
+                    emit (Rbt.Renderer.Cmd.FillPath(gradientFillPath x y w h radius, R.Solid c, R.NonZero))
+                | _ ->
+                    emit (Rbt.Renderer.Cmd.FillRect(R.rect x y w h, c))
+            | ValueNone ->
+                let clipPath = gradientFillPath x y w h radius
+                if rx > 0.0 && ry > 0.0 && abs (rx - ry) >= 0.01 && w > 0.0 && h > 0.0 then
+                    let gw = min 256 (max 2 (int (ceil w)))
+                    let gh = min 256 (max 2 (int (ceil h)))
+                    let gStops =
+                        match rawStops with
+                        | [] -> [||]
+                        | [s] -> [| s |]
+                        | first :: rest ->
+                            let mutable prev = first.Offset
+                            let mutable sorted = true
+                            let mutable count = 1
+                            let mutable cur = rest
+                            while not cur.IsEmpty do
+                                let h = cur.Head
+                                if h.Offset < prev then sorted <- false
+                                prev <- h.Offset
+                                count <- count + 1
+                                cur <- cur.Tail
+                            if sorted then
+                                let arr = Array.zeroCreate<R.GradientStop> count
+                                let mutable i = 0
+                                let mutable c = rawStops
+                                while not c.IsEmpty do
+                                    arr.[i] <- c.Head
+                                    i <- i + 1
+                                    c <- c.Tail
+                                arr
+                            else
+                                rawStops |> List.sortBy (fun s -> s.Offset) |> List.toArray
+                    let pixels = System.GC.AllocateUninitializedArray<uint32>(gw * gh)
+                    let invRx = 1.0 / rx
+                    let invRy = 1.0 / ry
+                    let sampleEll (t: float) =
+                        let t = if repeating then t - floor t else max 0.0 (min 1.0 t)
+                        if gStops.Length = 0 then 0u
+                        elif gStops.Length = 1 || t <= gStops.[0].Offset then R.Pixel.fromColorPremul gStops.[0].StopColor
+                        elif t >= gStops.[gStops.Length - 1].Offset then R.Pixel.fromColorPremul gStops.[gStops.Length - 1].StopColor
                         else
-                            rawStops |> List.sortBy (fun s -> s.Offset) |> List.toArray
-                let pixels = System.GC.AllocateUninitializedArray<uint32>(gw * gh)
-                let invRx = 1.0 / rx
-                let invRy = 1.0 / ry
-                let sampleEll (t: float) =
-                    let t = if repeating then t - floor t else max 0.0 (min 1.0 t)
-                    if gStops.Length = 0 then 0u
-                    elif gStops.Length = 1 || t <= gStops.[0].Offset then R.Pixel.fromColorPremul gStops.[0].StopColor
-                    elif t >= gStops.[gStops.Length - 1].Offset then R.Pixel.fromColorPremul gStops.[gStops.Length - 1].StopColor
-                    else
-                        let mutable idx = 0
-                        while idx + 1 < gStops.Length - 1 && t > gStops.[idx + 1].Offset do idx <- idx + 1
-                        let a = gStops.[idx]
-                        let b = gStops.[idx + 1]
-                        let f = if b.Offset = a.Offset then 0.0 else (t - a.Offset) / (b.Offset - a.Offset)
-                        let a0 = float a.StopColor.A / 255.0
-                        let a1 = float b.StopColor.A / 255.0
-                        let alpha = a0 + (a1 - a0) * f
-                        let pr = (float a.StopColor.R * a0) + (float b.StopColor.R * a1 - float a.StopColor.R * a0) * f
-                        let pg = (float a.StopColor.G * a0) + (float b.StopColor.G * a1 - float a.StopColor.G * a0) * f
-                        let pb = (float a.StopColor.B * a0) + (float b.StopColor.B * a1 - float a.StopColor.B * a0) * f
-                        R.Pixel.pack (byte (max 0.0 (min 255.0 (round pb)))) (byte (max 0.0 (min 255.0 (round pg)))) (byte (max 0.0 (min 255.0 (round pr)))) (byte (max 0.0 (min 255.0 (round (alpha * 255.0)))))
-                for py = 0 to gh - 1 do
-                    let gy = (y + (float py + 0.5) / float gh * h - cy) * invRy
-                    let row = py * gw
-                    for px = 0 to gw - 1 do
-                        let gx = (x + (float px + 0.5) / float gw * w - cx) * invRx
-                        pixels.[row + px] <- sampleEll (sqrt (gx * gx + gy * gy))
-                let gradFb = R.Framebuffer.ofArray pixels gw gh
-                hasImages <- true
-                emit (Rbt.Renderer.Cmd.Clip(clipPath, R.NonZero, [
-                    Rbt.Renderer.Cmd.DrawImage(gradFb, R.rect 0.0 0.0 (float gw) (float gh), R.rect x y w h, true)
-                ]))
-            else
-                let paint = R.RadialGradient(R.vec2 cx cy, (max 0.0 rx) * 1.0<R.px>, toGradientStops state.Opacity stops, spread)
-                emit (Rbt.Renderer.Cmd.FillPath(clipPath, paint, R.NonZero))
+                            let mutable idx = 0
+                            while idx + 1 < gStops.Length - 1 && t > gStops.[idx + 1].Offset do idx <- idx + 1
+                            let a = gStops.[idx]
+                            let b = gStops.[idx + 1]
+                            let f = if b.Offset = a.Offset then 0.0 else (t - a.Offset) / (b.Offset - a.Offset)
+                            let a0 = float a.StopColor.A / 255.0
+                            let a1 = float b.StopColor.A / 255.0
+                            let alpha = a0 + (a1 - a0) * f
+                            let pr = (float a.StopColor.R * a0) + (float b.StopColor.R * a1 - float a.StopColor.R * a0) * f
+                            let pg = (float a.StopColor.G * a0) + (float b.StopColor.G * a1 - float a.StopColor.G * a0) * f
+                            let pb = (float a.StopColor.B * a0) + (float b.StopColor.B * a1 - float a.StopColor.B * a0) * f
+                            R.Pixel.pack (byte (max 0.0 (min 255.0 (round pb)))) (byte (max 0.0 (min 255.0 (round pg)))) (byte (max 0.0 (min 255.0 (round pr)))) (byte (max 0.0 (min 255.0 (round (alpha * 255.0)))))
+                    for py = 0 to gh - 1 do
+                        let gy = (y + (float py + 0.5) / float gh * h - cy) * invRy
+                        let row = py * gw
+                        for px = 0 to gw - 1 do
+                            let gx = (x + (float px + 0.5) / float gw * w - cx) * invRx
+                            pixels.[row + px] <- sampleEll (sqrt (gx * gx + gy * gy))
+                    let gradFb = R.Framebuffer.ofArray pixels gw gh
+                    hasImages <- true
+                    emit (Rbt.Renderer.Cmd.Clip(clipPath, R.NonZero, [
+                        Rbt.Renderer.Cmd.DrawImage(gradFb, R.rect 0.0 0.0 (float gw) (float gh), R.rect x y w h, true)
+                    ]))
+                else
+                    let paint = R.RadialGradient(R.vec2 cx cy, (max 0.0 rx) * 1.0<R.px>, rawStops, spread)
+                    emit (Rbt.Renderer.Cmd.FillPath(clipPath, paint, R.NonZero))
 
         | FillConicGradient(x, y, w, h, fromAngle, atXPct, atYPct, stops, radius, _repeating) ->
             let cx = x + w * (atXPct / 100.0)
@@ -1827,7 +1950,19 @@ let rec private translateCmdBufRange
         if state.Opacity <= 0.0 then ()
         else
             hasImages <- true
-            if state.Opacity < 1.0 then emit (Rbt.Renderer.Cmd.Filtered([ R.OpacityFilter state.Opacity ], [ cmd ]))
+            if state.Opacity < 1.0 then
+                let filtered = Rbt.Renderer.Cmd.Filtered([ R.OpacityFilter state.Opacity ], [ cmd ])
+                match cmd with
+                | Rbt.Renderer.Cmd.DrawImage(_, _, dst, _) when nonAxisAlignedDepth = 0 ->
+                    let bx = floor (float dst.Pos.X)
+                    let by = floor (float dst.Pos.Y)
+                    let bw = ceil (float dst.Pos.X + float dst.Size.X) - bx
+                    let bh = ceil (float dst.Pos.Y + float dst.Size.Y) - by
+                    if bw > 0.0 && bh > 0.0 then
+                        emit (Rbt.Renderer.Cmd.Clip(rectPath bx by bw bh, R.NonZero, [ filtered ]))
+                    else
+                        emit filtered
+                | _ -> emit filtered
             else emit cmd
 
     let inline lookupVarInfo face weight fontSize =
@@ -2332,45 +2467,53 @@ let rec private translateCmdBufRange
                 let radius = if (hdr.Flags &&& 1) <> 0 then Some (Browser.VmWire.cmdBufReadFloat buf (p + 64)) else None
                 let repeating = (hdr.Flags &&& 2) <> 0
                 let spread = if repeating then R.Repeat else R.Pad
-                let clipPath = gradientFillPath x y w h radius
                 let stops = cbReadGradientStops state.Opacity buf (Browser.VmWire.cmdBufReadInt buf (p + 72)) (Browser.VmWire.cmdBufReadInt buf (p + 76))
-                if rx > 0.0 && ry > 0.0 && abs (rx - ry) >= 0.01 && w > 0.0 && h > 0.0 then
-                    let gw = min 256 (max 2 (int (ceil w)))
-                    let gh = min 256 (max 2 (int (ceil h)))
-                    let gStops = stops |> List.sortBy (fun s -> s.Offset) |> List.toArray
-                    let pixels = System.GC.AllocateUninitializedArray<uint32>(gw * gh)
-                    let invRx = 1.0 / rx
-                    let invRy = 1.0 / ry
-                    let sampleEll (t: float) =
-                        let t = if repeating then t - floor t else max 0.0 (min 1.0 t)
-                        if gStops.Length = 0 then 0u
-                        elif gStops.Length = 1 || t <= gStops.[0].Offset then R.Pixel.fromColorPremul gStops.[0].StopColor
-                        elif t >= gStops.[gStops.Length - 1].Offset then R.Pixel.fromColorPremul gStops.[gStops.Length - 1].StopColor
-                        else
-                            let mutable idx = 0
-                            while idx + 1 < gStops.Length - 1 && t > gStops.[idx + 1].Offset do idx <- idx + 1
-                            let a = gStops.[idx]
-                            let b = gStops.[idx + 1]
-                            let f = if b.Offset = a.Offset then 0.0 else (t - a.Offset) / (b.Offset - a.Offset)
-                            let a0 = float a.StopColor.A / 255.0
-                            let a1 = float b.StopColor.A / 255.0
-                            let alpha = a0 + (a1 - a0) * f
-                            let pr = (float a.StopColor.R * a0) + (float b.StopColor.R * a1 - float a.StopColor.R * a0) * f
-                            let pg = (float a.StopColor.G * a0) + (float b.StopColor.G * a1 - float a.StopColor.G * a0) * f
-                            let pb = (float a.StopColor.B * a0) + (float b.StopColor.B * a1 - float a.StopColor.B * a0) * f
-                            R.Pixel.pack (byte (max 0.0 (min 255.0 (round pb)))) (byte (max 0.0 (min 255.0 (round pg)))) (byte (max 0.0 (min 255.0 (round pr)))) (byte (max 0.0 (min 255.0 (round (alpha * 255.0)))))
-                    for py = 0 to gh - 1 do
-                        let gy = (y + (float py + 0.5) / float gh * h - cy) * invRy
-                        let row = py * gw
-                        for px = 0 to gw - 1 do
-                            let gx = (x + (float px + 0.5) / float gw * w - cx) * invRx
-                            pixels.[row + px] <- sampleEll (sqrt (gx * gx + gy * gy))
-                    hasImages <- true
-                    emit (Rbt.Renderer.Cmd.Clip(clipPath, R.NonZero, [
-                        Rbt.Renderer.Cmd.DrawImage(R.Framebuffer.ofArray pixels gw gh, R.rect 0.0 0.0 (float gw) (float gh), R.rect x y w h, true)
-                    ]))
-                else
-                    emit (Rbt.Renderer.Cmd.FillPath(clipPath, R.RadialGradient(R.vec2 cx cy, (max 0.0 rx) * 1.0<R.px>, stops, spread), R.NonZero))
+                match tryConstantStopColor stops with
+                | ValueSome c ->
+                    match radius with
+                    | Some r when r > 0.0 ->
+                        emit (Rbt.Renderer.Cmd.FillPath(gradientFillPath x y w h radius, R.Solid c, R.NonZero))
+                    | _ ->
+                        emit (Rbt.Renderer.Cmd.FillRect(R.rect x y w h, c))
+                | ValueNone ->
+                    let clipPath = gradientFillPath x y w h radius
+                    if rx > 0.0 && ry > 0.0 && abs (rx - ry) >= 0.01 && w > 0.0 && h > 0.0 then
+                        let gw = min 256 (max 2 (int (ceil w)))
+                        let gh = min 256 (max 2 (int (ceil h)))
+                        let gStops = stops |> List.sortBy (fun s -> s.Offset) |> List.toArray
+                        let pixels = System.GC.AllocateUninitializedArray<uint32>(gw * gh)
+                        let invRx = 1.0 / rx
+                        let invRy = 1.0 / ry
+                        let sampleEll (t: float) =
+                            let t = if repeating then t - floor t else max 0.0 (min 1.0 t)
+                            if gStops.Length = 0 then 0u
+                            elif gStops.Length = 1 || t <= gStops.[0].Offset then R.Pixel.fromColorPremul gStops.[0].StopColor
+                            elif t >= gStops.[gStops.Length - 1].Offset then R.Pixel.fromColorPremul gStops.[gStops.Length - 1].StopColor
+                            else
+                                let mutable idx = 0
+                                while idx + 1 < gStops.Length - 1 && t > gStops.[idx + 1].Offset do idx <- idx + 1
+                                let a = gStops.[idx]
+                                let b = gStops.[idx + 1]
+                                let f = if b.Offset = a.Offset then 0.0 else (t - a.Offset) / (b.Offset - a.Offset)
+                                let a0 = float a.StopColor.A / 255.0
+                                let a1 = float b.StopColor.A / 255.0
+                                let alpha = a0 + (a1 - a0) * f
+                                let pr = (float a.StopColor.R * a0) + (float b.StopColor.R * a1 - float a.StopColor.R * a0) * f
+                                let pg = (float a.StopColor.G * a0) + (float b.StopColor.G * a1 - float a.StopColor.G * a0) * f
+                                let pb = (float a.StopColor.B * a0) + (float b.StopColor.B * a1 - float a.StopColor.B * a0) * f
+                                R.Pixel.pack (byte (max 0.0 (min 255.0 (round pb)))) (byte (max 0.0 (min 255.0 (round pg)))) (byte (max 0.0 (min 255.0 (round pr)))) (byte (max 0.0 (min 255.0 (round (alpha * 255.0)))))
+                        for py = 0 to gh - 1 do
+                            let gy = (y + (float py + 0.5) / float gh * h - cy) * invRy
+                            let row = py * gw
+                            for px = 0 to gw - 1 do
+                                let gx = (x + (float px + 0.5) / float gw * w - cx) * invRx
+                                pixels.[row + px] <- sampleEll (sqrt (gx * gx + gy * gy))
+                        hasImages <- true
+                        emit (Rbt.Renderer.Cmd.Clip(clipPath, R.NonZero, [
+                            Rbt.Renderer.Cmd.DrawImage(R.Framebuffer.ofArray pixels gw gh, R.rect 0.0 0.0 (float gw) (float gh), R.rect x y w h, true)
+                        ]))
+                    else
+                        emit (Rbt.Renderer.Cmd.FillPath(clipPath, R.RadialGradient(R.vec2 cx cy, (max 0.0 rx) * 1.0<R.px>, stops, spread), R.NonZero))
             | 46 -> // FillConicGradient
                 let x = Browser.VmWire.cmdBufReadFloat buf p
                 let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)
@@ -2465,18 +2608,20 @@ let rec private translateCmdBufRange
                 push (ScrollGroup (StickyLayer (baseX, baseY, boxW, boxH, leftOpt, rightOpt, topOpt, bottomOpt, cb, portX, portY, portW, portH), cmds))
             | 54 -> // SaveMask
                 let maskCmds = translateCmdBufRange zoom buf resolveImage (p + 8) nextPos (depth + 1) |> resolveForComposition 0.0 0.0
+                let bounds = extractMaskBounds maskCmds
                 stateShared <- true
-                push (MaskGroup (maskCmds, None, state, cmds))
+                push (MaskGroup (maskCmds, bounds, state, cmds))
             | 55 -> // SaveBlendMode
                 let mode = Browser.VmWire.cmdBufReadString buf (Browser.VmWire.cmdBufReadInt buf p)
                 push (BlendGroup (toBlendMode mode, cmds))
             | 56 -> // SaveMaskLuminance
                 let innerCmds = translateCmdBufRange zoom buf resolveImage (p + 8) nextPos (depth + 1) |> resolveForComposition 0.0 0.0
+                let bounds = extractMaskBounds innerCmds
                 let maskCmds =
                     if innerCmds.IsEmpty then []
                     else [ Rbt.Renderer.Cmd.Filtered([ R.Custom luminanceToAlphaPass ], innerCmds) ]
                 stateShared <- true
-                push (MaskGroup (maskCmds, None, state, cmds))
+                push (MaskGroup (maskCmds, bounds, state, cmds))
             | 57 -> // ApplyBackdropFilter
                 let x = Browser.VmWire.cmdBufReadFloat buf p
                 let y = Browser.VmWire.cmdBufReadFloat buf (p + 8)

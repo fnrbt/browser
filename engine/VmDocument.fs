@@ -1974,6 +1974,155 @@ let private computePaintOnlyPatch (doc: Document) (prevRoot: IncrementalLayout.M
         Some (prevRoot, newRoot, { x = minX; y = minY; width = maxX - minX; height = maxY - minY })
     else None
 
+let private computeLayoutDamagePatch (doc: Document) (viewW: float) (viewH: float) (prevRoot: IncrementalLayout.MLayoutBox) (newRoot: IncrementalLayout.MLayoutBox) : (IncrementalLayout.MLayoutBox * IncrementalLayout.MLayoutBox * DamageTracker.Rect) option =
+    let maxVisited = 4096
+    let mutable visited = 0
+    let mutable ok = true
+    let mutable hasRect = false
+    let mutable minX = System.Double.PositiveInfinity
+    let mutable minY = System.Double.PositiveInfinity
+    let mutable maxX = System.Double.NegativeInfinity
+    let mutable maxY = System.Double.NegativeInfinity
+    let unionRect x y w h =
+        if not hasRect then
+            hasRect <- true
+            minX <- x; minY <- y; maxX <- x + w; maxY <- y + h
+        else
+            if x < minX then minX <- x
+            if y < minY then minY <- y
+            if x + w > maxX then maxX <- x + w
+            if y + h > maxY then maxY <- y + h
+    let isUnsafeStyle (st: Browser.Style.Style) =
+        st.Transform.IsSome
+        || st.Filter.IsSome
+        || st.BackdropFilter.IsSome
+        || (st.MixBlendMode.IsSome && st.MixBlendMode <> Some "normal")
+        || (st.Opacity |> Option.defaultValue 1.0) < 1.0
+        || (st.StackPaintFlags &&& (Browser.Style.StackPaintClipPath ||| Browser.Style.StackPaintMask)) <> 0
+        || st.Position = Browser.Style.Fixed
+        || st.Position = Browser.Style.Sticky
+    let unionBoxPaint (ax: float) (ay: float) (b: IncrementalLayout.MLayoutBox) (st: Browser.Style.Style) =
+        let wPos = max 0.0 b.width
+        let hPos = max 0.0 b.height
+        let mutable lx = 0.0
+        let mutable rx = wPos
+        let mutable ty = 0.0
+        let mutable by = hPos
+        match st.OutlineWidth with
+        | Some ow when ow > 0.0 ->
+            let ext = ow + max 0.0 (st.OutlineOffset |> Option.defaultValue 0.0)
+            lx <- min lx (-ext); rx <- max rx (wPos + ext)
+            ty <- min ty (-ext); by <- max by (hPos + ext)
+        | _ -> ()
+        match st.BoxShadow with
+        | Some shadows ->
+            for sh in shadows do
+                if not sh.Inset then
+                    let pad = max 0.0 sh.BlurRadius * 3.0 + abs sh.SpreadRadius + 8.0
+                    lx <- min lx (min 0.0 (sh.OffsetX - pad))
+                    rx <- max rx (wPos + max 0.0 (sh.OffsetX + pad))
+                    ty <- min ty (min 0.0 (sh.OffsetY - pad))
+                    by <- max by (hPos + max 0.0 (sh.OffsetY + pad))
+        | None -> ()
+        match st.TextShadow with
+        | Some tshadows ->
+            for sh in tshadows do
+                let pad = max 0.0 sh.BlurRadius * 3.0 + 4.0
+                lx <- min lx (min 0.0 (sh.OffsetX - pad))
+                rx <- max rx (wPos + max 0.0 (sh.OffsetX + pad))
+                ty <- min ty (min 0.0 (sh.OffsetY - pad))
+                by <- max by (hPos + max 0.0 (sh.OffsetY + pad))
+        | None -> ()
+        if b.tag = "text" then
+            let overhang = max 2.0 (max 0.0 (st.FontSize - hPos) * 0.5 + 2.0)
+            lx <- min lx (-overhang); rx <- max rx (wPos + overhang)
+            ty <- min ty (-overhang); by <- max by (hPos + overhang)
+        let pad = 4.0
+        unionRect (ax + lx - pad) (ay + ty - pad) (rx - lx + pad * 2.0) (by - ty + pad * 2.0)
+    let rec unionSubtree (ax: float) (ay: float) (b: IncrementalLayout.MLayoutBox) =
+        if not ok then ()
+        else
+            visited <- visited + 1
+            if visited > maxVisited
+               || b.tag = "svg"
+               || isUnsafeStyle b.style
+               || (b.nodeId > 0 && Map.containsKey b.nodeId doc.InnerScroll) then
+                ok <- false
+            else
+                unionBoxPaint ax ay b b.style
+                if not (Style.clipsOverflow b.style) then
+                    let mutable cur = b.children
+                    while ok && not cur.IsEmpty do
+                        let c = cur.Head
+                        unionSubtree (ax + c.x) (ay + c.y) c
+                        cur <- cur.Tail
+    let hasStackingChange (os: Browser.Style.Style) (ns: Browser.Style.Style) =
+        os.ZIndex <> ns.ZIndex
+        || os.Isolation <> ns.Isolation
+        || os.StackPaintFlags <> ns.StackPaintFlags
+        || os.Position <> ns.Position
+    let hasHtmlBodyBgChange (tag: string) (os: Browser.Style.Style) (ns: Browser.Style.Style) =
+        (tag = "html" || tag = "body")
+        && (os.BackgroundColor <> ns.BackgroundColor || os.BackgroundImage <> ns.BackgroundImage)
+    let rec walk (oax: float) (oay: float) (nax: float) (nay: float) (oldBox: IncrementalLayout.MLayoutBox) (newBox: IncrementalLayout.MLayoutBox) =
+        if not ok || obj.ReferenceEquals(oldBox, newBox) then ()
+        else
+            visited <- visited + 1
+            if visited > maxVisited
+               || oldBox.tag = "svg" || newBox.tag = "svg"
+               || isUnsafeStyle oldBox.style || isUnsafeStyle newBox.style
+               || (oldBox.nodeId > 0 && Map.containsKey oldBox.nodeId doc.InnerScroll)
+               || (newBox.nodeId > 0 && Map.containsKey newBox.nodeId doc.InnerScroll) then
+                ok <- false
+            else
+                let obx = oax + oldBox.x
+                let oby = oay + oldBox.y
+                let nbx = nax + newBox.x
+                let nby = nay + newBox.y
+                let styleChanged = not (obj.ReferenceEquals(oldBox.style, newBox.style))
+                if styleChanged && (hasStackingChange oldBox.style newBox.style
+                                    || hasHtmlBodyBgChange oldBox.tag oldBox.style newBox.style
+                                    || hasHtmlBodyBgChange newBox.tag oldBox.style newBox.style) then
+                    ok <- false
+                elif oldBox.x <> newBox.x || oldBox.y <> newBox.y
+                     || oldBox.width <> newBox.width || oldBox.height <> newBox.height
+                     || oldBox.tag <> newBox.tag then
+                    if Style.clipsOverflow oldBox.style && Style.clipsOverflow newBox.style then
+                        unionBoxPaint obx oby oldBox oldBox.style
+                        unionBoxPaint nbx nby newBox newBox.style
+                    else
+                        unionSubtree obx oby oldBox
+                        unionSubtree nbx nby newBox
+                else
+                    if styleChanged || oldBox.text <> newBox.text then
+                        unionBoxPaint obx oby oldBox oldBox.style
+                        unionBoxPaint nbx nby newBox newBox.style
+                    let mutable os = oldBox.children
+                    let mutable ns = newBox.children
+                    let mutable matched = true
+                    while ok && matched && not os.IsEmpty && not ns.IsEmpty do
+                        walk obx oby nbx nby os.Head ns.Head
+                        os <- os.Tail
+                        ns <- ns.Tail
+                    while ok && not os.IsEmpty do
+                        matched <- false
+                        let c = os.Head
+                        unionSubtree (obx + c.x) (oby + c.y) c
+                        os <- os.Tail
+                    while ok && not ns.IsEmpty do
+                        matched <- false
+                        let c = ns.Head
+                        unionSubtree (nbx + c.x) (nby + c.y) c
+                        ns <- ns.Tail
+    walk 0.0 0.0 0.0 0.0 prevRoot newRoot
+    let inline isFinite (x: float) = not (System.Double.IsNaN x || System.Double.IsInfinity x)
+    if ok && hasRect && maxX > minX && maxY > minY
+       && isFinite minX && isFinite minY
+       && isFinite maxX && isFinite maxY
+       && (maxX - minX) * (maxY - minY) <= 0.5 * viewW * viewH then
+        Some (prevRoot, newRoot, { x = minX; y = minY; width = maxX - minX; height = maxY - minY })
+    else None
+
 let private computeSubtreeInkPatch
     (doc: Document)
     (prevRoot: IncrementalLayout.MLayoutBox)
@@ -2101,6 +2250,10 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
         | None -> doc.Cache, doc.CacheContents, false
     let ctx = { Units.Context.defaults with ViewportWidth = width; ViewportHeight = height; QuirksMode = doc.QuirksMode; ScrollX = doc.ScrollX; ScrollY = doc.ScrollY }
     let mediaEnv = Cascade.getMediaEnvironment ()
+    let prevScrollbarWidth = doc.LastScrollbarWidth
+    let prevLayoutForDamage = doc.PrevLayout
+    let prevSnapForDamage = doc.LastLayoutSnapshot
+    let prevHasScrollState = doc.HasScrollStateContainers
     let paintPatched =
         if not (doc.Root.dirty || doc.Root.subtreeDirty) || doc.Cache.Entries.Count = 0 || doc.HasScrollStateContainers
            || not doc.PendingImages.IsEmpty || doc.PendingFonts then None
@@ -2460,12 +2613,27 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
         doc.CacheStyleSnapshot <- Some (doc.Sheet, width, height, mediaEnv, doc.FontVersion, doc.Factory.hooks.selectorStateVersion)
         doc.LastLayoutSnapshot <- Some (doc.Sheet, width, height, mediaEnv, doc.FontVersion, doc.Factory.hooks.selectorStateVersion)
         doc.LayoutPass <- IncrementalLayout.captureLayoutPass()
+        let postHasScrollState = IncrementalLayout.lastLayoutHadScrollState ()
+        let layoutDamagePatch =
+            if prevHasScrollState || postHasScrollState
+               || not doc.PendingImages.IsEmpty || doc.PendingFonts then None
+            else
+                match prevLayoutForDamage, prevSnapForDamage with
+                | Some prevRoot, Some (snapSheet, snapW, snapH, snapEnv, snapFontVer, _)
+                    when not (obj.ReferenceEquals(prevRoot, box))
+                         && obj.ReferenceEquals(snapSheet, doc.Sheet)
+                         && snapW = width && snapH = height
+                         && snapEnv = mediaEnv
+                         && snapFontVer = doc.FontVersion
+                         && prevScrollbarWidth = doc.LastScrollbarWidth ->
+                    computeLayoutDamagePatch doc width height prevRoot box
+                | _ -> None
         doc.Layout <- Some box
         doc.PrevLayout <- Some box
-        doc.LastPaintOnlyPatch <- None
+        doc.LastPaintOnlyPatch <- layoutDamagePatch
         doc.ViewWidth <- width
         doc.ViewHeight <- height
-        doc.HasScrollStateContainers <- IncrementalLayout.lastLayoutHadScrollState ()
+        doc.HasScrollStateContainers <- postHasScrollState
         doc.ScrollStateStuck <-
             if doc.HasScrollStateContainers then
                 IncrementalLayout.computeScrollStateStuckMap box doc.ScrollX doc.ScrollY width height
