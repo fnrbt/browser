@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <RbtImageVersion Condition="'$(RbtImageVersion)' == ''">0.1.6</RbtImageVersion>
-    <RbtRendererVersion Condition="'$(RbtRendererVersion)' == ''">0.1.17</RbtRendererVersion>
+    <RbtRendererVersion Condition="'$(RbtRendererVersion)' == ''">0.1.19</RbtRendererVersion>
     <OutputType>Library</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -13,6 +13,7 @@
     <Compile Include="src/VmDocumentSession.fs" />
     <Compile Include="src/SnapshotLoader.fs" />
     <Compile Include="src/BrowserPlatform.fs" />
+    <Compile Include="src/PlatformHost.fs" />
     <Compile Include="src/RbtOsBrowserHost.fs" />
     <Compile Include="src/MediaWorker.fs" />
     <Compile Include="src/ImageDecode.fs" />
@@ -39,6 +40,8 @@
     <PackageReference Include="Rbt.EventLoop" Version="0.2.0" />
     <PackageReference Include="Rbt.Renderer" Version="$(RbtRendererVersion)" Condition="'$(RbtRendererProject)' == ''" />
     <ProjectReference Include="$(RbtRendererProject)" Condition="'$(RbtRendererProject)' != ''" />
+    <PackageReference Include="Rbt.Platform" Version="$(RbtPlatformVersion)" Condition="'$(RbtPlatformProject)' == ''" />
+    <ProjectReference Include="$(RbtPlatformProject)" Condition="'$(RbtPlatformProject)' != ''" />
     <PackageReference Include="Rbt.Image" Version="$(RbtImageVersion)" />
   </ItemGroup>
   <!-- Engine-only consumers can still build without the native media toolchain.

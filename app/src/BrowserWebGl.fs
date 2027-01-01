@@ -19,6 +19,17 @@ let private MaxCanvasShmBytes = 67108864L // 64 MiB sparse cap (matches CanvasBa
 [<Literal>]
 let private MaxTypedScratchEntries = 64
 
+let mutable private deviceFactory : unit -> Result<IGpuDevice, string> =
+    fun () -> VulkanDevice.create ()
+
+/// Injects the IGpuDevice provider used by WebGL2 contexts (e.g. native RBT-OS backend).
+let setDeviceFactory (factory: unit -> Result<IGpuDevice, string>) : unit =
+    deviceFactory <- factory
+
+/// Restores the default VulkanDevice.create() IGpuDevice provider.
+let resetDeviceFactory () : unit =
+    deviceFactory <- fun () -> VulkanDevice.create ()
+
 type Realm() =
     let contexts = Dictionary<int, GlCtx>()
     let staged = Dictionary<int, byte[]>()
@@ -36,7 +47,7 @@ type Realm() =
         match sharedDev with
         | Some d -> Ok d
         | Option.None ->
-            match VulkanDevice.create () with
+            match deviceFactory () with
             | Error e -> Error e
             | Ok d ->
                 sharedDev <- Some d

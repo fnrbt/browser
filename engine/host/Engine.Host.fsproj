@@ -9,7 +9,7 @@
     <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('Windows'))">net10.0;net10.0-windows</TargetFrameworks>
     <TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('Windows'))">net10.0</TargetFrameworks>
     <UseWindowsForms Condition="'$(TargetFramework)' == 'net10.0-windows'">true</UseWindowsForms>
-    <RbtRendererVersion Condition="'$(RbtRendererVersion)' == ''">0.1.17</RbtRendererVersion>
+    <RbtRendererVersion Condition="'$(RbtRendererVersion)' == ''">0.1.19</RbtRendererVersion>
   </PropertyGroup>
 
   <ItemGroup>

@@ -724,6 +724,48 @@ let private runAppMain (argv: string[]) : int =
         if App.Sim.ChromeTests.runDomInternalSlotsOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-dynamic-script-test" then
         if App.Sim.ChromeTests.runDynamicScriptDomOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--platform-caps-test" then
+        try
+            Platform.PlatformHost.setSystemClipboardEnabled false
+            Platform.PlatformHost.resetEnv ()
+            let env = Platform.PlatformHost.current ()
+            let failIf cond msg = if cond then failwith msg
+            failIf env.Net.IsNone "missing Net cap"
+            failIf env.Trust.IsNone "missing Trust cap"
+            failIf env.Fonts.IsNone "missing Fonts cap"
+            failIf env.Powerbox.IsNone "missing Powerbox cap"
+            failIf env.Clipboard.IsNone "missing Clipboard cap"
+            failIf env.ClockEntropy.IsNone "missing ClockEntropy cap"
+            failIf env.Portal.IsNone "missing Portal cap"
+            failIf env.GpuSurface.IsNone "missing GpuSurface cap"
+            Platform.PlatformHost.writeClipboard "rbt-platform-smoke"
+            let gotClip = Platform.PlatformHost.tryReadClipboard ()
+            failIf (gotClip <> Some "rbt-platform-smoke") (sprintf "clipboard round-trip mismatch: %A" gotClip)
+            let t0 = Platform.PlatformHost.monotonicNs ()
+            let t1 = Platform.PlatformHost.monotonicNs ()
+            failIf (t1 < t0) "monotonic clock moved backwards"
+            failIf (Platform.PlatformHost.wallUnixMs () <= 0L) "wallUnixMs <= 0"
+            let rng = Array.zeroCreate<byte> 32
+            Platform.PlatformHost.fillRandom rng 0 rng.Length
+            failIf (rng |> Array.forall ((=) 0uy)) "fillRandom produced all zeroes"
+            // Verify RbtOsBrowserHost adapters over IPlatformEnv
+            let _connector = Platform.RbtOsBrowserHost.rawTcpConnectorFromNetCap env.Net.Value
+            let mutable lastTitle = ""
+            let win = Platform.RbtOsBrowserHost.browserWindowFromGpuSurface env.GpuSurface.Value (fun t -> lastTitle <- t)
+            let rgba = Array.zeroCreate<byte> (4 * 4 * 4)
+            win.PresentRgba rgba 4 4 16
+            win.SetTitle("ok")
+            failIf (lastTitle <> "ok") "browserWindowFromGpuSurface SetTitle failed"
+            // Verify WebGL2/WebGPU IGpuDevice factory injection hooks
+            App.BrowserWebGl.setDeviceFactory (fun () -> Error "injected")
+            App.BrowserWebGl.resetDeviceFactory ()
+            App.BrowserWebGpu.setDeviceFactory (fun () -> Error "injected")
+            App.BrowserWebGpu.resetDeviceFactory ()
+            printfn "PASS platform-caps-test"
+            0
+        with ex ->
+            eprintfn "FAIL platform-caps-test: %s" ex.Message
+            1
     elif argv.Length > 0 && argv.[0] = "--dombridge-url-test" then
         if App.Sim.ChromeTests.runUrlConstructorOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-parser-script-test" then

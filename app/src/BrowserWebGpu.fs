@@ -86,6 +86,17 @@ type internal StagingSlot = {
     mutable Fence: GpuFence option
 }
 
+let mutable private deviceFactory : unit -> Result<IGpuDevice, string> =
+    fun () -> VulkanDevice.create ()
+
+/// Injects the IGpuDevice provider used by WebGPU realms (e.g. native RBT-OS backend).
+let setDeviceFactory (factory: unit -> Result<IGpuDevice, string>) : unit =
+    deviceFactory <- factory
+
+/// Restores the default VulkanDevice.create() IGpuDevice provider.
+let resetDeviceFactory () : unit =
+    deviceFactory <- fun () -> VulkanDevice.create ()
+
 type Realm() =
     let mutable devOpt : IGpuDevice option = Option.None
     let mutable nextId = 1
@@ -114,7 +125,7 @@ type Realm() =
         match devOpt with
         | Some d -> Ok d
         | Option.None ->
-            match VulkanDevice.create () with
+            match deviceFactory () with
             | Error e -> Error e
             | Ok d -> devOpt <- Some d; Ok d
 

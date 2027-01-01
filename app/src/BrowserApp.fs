@@ -153,10 +153,6 @@ let private traceCmdStats (label: string) (cmds: Cmd list) =
 // Display server detection
 // =============================================================================
 
-/// What the window does with files dropped on it from another application (window
-/// coordinates, file paths); set once the browser state exists.
-let mutable private fileDropHandler : float -> float -> string list -> unit = fun _ _ _ -> ()
-
 let private useGles = Environment.GetEnvironmentVariable("BROWSER_GLES") = "1"
 let private softwareGles = useGles && Environment.GetEnvironmentVariable("LIBGL_ALWAYS_SOFTWARE") = "1"
 
@@ -193,43 +189,6 @@ type private FrameRenderer(gles: bool) =
             gl.Readback()
     interface IDisposable with
         member _.Dispose() = destroy ()
-
-// The X11 backend creates its native window in Run, before its first render.
-// Preserve existing pixels across resize instead of clearing them to black.
-let private createX11Window title width height : IWindow =
-    let window = X11Window.X11Window.Create(title, width, height)
-    let x11 = window :?> X11Window.X11Window
-    let mutable configured = false
-    { new IWindow with
-        member _.Run(onInput, onRender) =
-            window.Run(onInput, fun w h ->
-                if not configured then
-                    let client = x11.Client
-                    let buffer = client.SendBuf
-                    let pos = client.SendPos
-                    // ChangeWindowAttributes: CWBackPixmap=None, CWBitGravity=NorthWestGravity.
-                    buffer.[pos] <- 2uy
-                    buffer.[pos + 1] <- 0uy
-                    X11Client.X11.writeU16 buffer (pos + 2) 5us
-                    X11Client.X11.writeU32 buffer (pos + 4) x11.WindowId
-                    X11Client.X11.writeU32 buffer (pos + 8) 17u
-                    X11Client.X11.writeU32 buffer (pos + 12) 0u
-                    X11Client.X11.writeU32 buffer (pos + 16) 1u
-                    client.Send(20)
-                    configured <- true
-                    App.Shell.Xdnd.install x11 (fun delay callback -> window.SetTimeout(delay, callback) |> ignore)
-                        (fun x y paths -> fileDropHandler x y paths)
-                onRender w h)
-        member _.RequestRedraw() = window.RequestRedraw()
-        member _.SetTimeout(delay, callback) = window.SetTimeout(delay, callback)
-        member _.ClearTimeout(id) = window.ClearTimeout(id)
-        member _.Close() = window.Close()
-        member _.SetCursor(name) = window.SetCursor(name)
-        member _.HasServerDecorations = window.HasServerDecorations
-        member _.InteractiveMove() = window.InteractiveMove()
-        member _.SetMinimized() = window.SetMinimized()
-        member _.ToggleMaximize() = window.ToggleMaximize()
-        member _.SetTitle(title) = window.SetTitle(title) }
 
 let mutable private waylandBackend = false
 
@@ -271,24 +230,19 @@ let private loopThreadRedraws (window: IWindow) : IWindow =
         member _.ToggleMaximize() = window.ToggleMaximize()
         member _.SetTitle(title) = window.SetTitle(title) }
 
-let private createWindow (title: string) (width: int) (height: int) : IWindow =
-    // Try Wayland first
+let private createWindow (title: string) (width: int) (height: int) : IWindow * ITextInputTarget option =
     let waylandDisplay = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY")
-    if waylandDisplay <> null && waylandDisplay <> "" then
-        try
-            // Rbt.Platform 0.1.0 selects its GBM/DMA-BUF presenter with this switch.
-            if useGles then
-                Environment.SetEnvironmentVariable("VIDTERM_GL_DIRECT", if softwareGles then "0" else "1")
-            let w = WaylandWindow.WaylandWindow.Create(title, width, height)
-            eprintfn "[backend] Wayland (WAYLAND_DISPLAY=%s)" waylandDisplay
-            waylandBackend <- true
-            loopThreadRedraws w
-        with ex ->
-            eprintfn "[backend] Wayland failed (%s), falling back to X11" ex.Message
-            createX11Window title width height
+    let hasWayland = not (String.IsNullOrEmpty(waylandDisplay))
+    if hasWayland && useGles then
+        Environment.SetEnvironmentVariable("VIDTERM_GL_DIRECT", if softwareGles then "0" else "1")
+    // Rbt.Platform owns backend selection (RBT-OS, Wayland, or fallback) — no X11 glue in browser.
+    let raw = Window.create title width height
+    if hasWayland then
+        eprintfn "[backend] Wayland (WAYLAND_DISPLAY=%s)" waylandDisplay
+        waylandBackend <- true
     else
-        eprintfn "[backend] X11 (no WAYLAND_DISPLAY)"
-        createX11Window title width height
+        eprintfn "[backend] Rbt.Platform default window backend"
+    loopThreadRedraws raw, Window.asTextInput raw
 
 // =============================================================================
 // Per-tab state
@@ -4079,24 +4033,29 @@ let run (argv: string array) longWasmTest coldWasm =
     if initialUrl = "" then
         loadDocumentContent state "" defaultHtml
 
-    // Create window
-    let window = createWindow "Browser" width height
+    // Route clipboard through Rbt.Platform.Caps (wl-copy/wl-paste when Wayland is active).
+    Platform.PlatformHost.setSystemClipboardEnabled (not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"))))
+    App.Shell.TextField.clipboardGet <- Platform.PlatformHost.tryReadClipboard
+    App.Shell.TextField.clipboardSet <- Platform.PlatformHost.writeClipboard
+
+    // Create window via unified Rbt.Platform.Window.create + ITextInputTarget contract.
+    let window, textInputOpt = createWindow "Browser" width height
     state.WakeDriver <- fun () -> window.RequestRedraw()
-    // Files dropped from another application go to the page (a VM document) as DropFiles.
-    fileDropHandler <- fun x y paths ->
-        let tab = getActiveTab state
-        if tab.VmDocument.IsSome then
-            let px, py = vmContentPoint state x y
-            let files =
-                paths |> List.choose (fun path ->
-                    try
-                        let info = IO.FileInfo path
-                        if info.Exists && info.Length <= 64L * 1024L * 1024L then
-                            Some (info.Name, App.Shell.Xdnd.mimeTypeOf info.Name, IO.File.ReadAllBytes path)
-                        else None
-                    with _ -> None)
-            if not files.IsEmpty && py >= 0.0 then
-                ignore (sendVmInput state tab (Browser.VmWire.DropFiles(px, py, files)))
+    match textInputOpt with
+    | Some target ->
+        target.SetTextInputHandler(Some (fun ev ->
+            match ev with
+            | TextInputEvent.Commit text when not (String.IsNullOrEmpty text) ->
+                match Focus.binding with
+                | Some (RawBinding sink) -> sink.TextInput text
+                | Some (TextBinding (value, _)) -> value.Value <- value.Peek() + text
+                | None ->
+                    let tab = getActiveTab state
+                    if tab.VmDocument.IsSome then
+                        ignore (sendVmInput state tab (Browser.VmWire.Paste text))
+                window.RequestRedraw()
+            | _ -> ()))
+    | None -> ()
     // Wire up chrome callbacks now that we have the state
     state.Callbacks <- makeChromeCallbacks state
 

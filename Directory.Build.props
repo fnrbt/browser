@@ -1,12 +1,15 @@
 <Project>
   <PropertyGroup>
-    <RbtCompilerVersion Condition="'$(RbtCompilerVersion)' == ''">0.2.40</RbtCompilerVersion>
-    <RbtStdlibVersion Condition="'$(RbtStdlibVersion)' == ''">0.2.40</RbtStdlibVersion>
-    <RbtHtmlEngineVersion Condition="'$(RbtHtmlEngineVersion)' == ''">0.1.40</RbtHtmlEngineVersion>
+    <RbtCompilerVersion Condition="'$(RbtCompilerVersion)' == ''">0.2.41</RbtCompilerVersion>
+    <RbtStdlibVersion Condition="'$(RbtStdlibVersion)' == ''">0.2.41</RbtStdlibVersion>
+    <RbtHtmlEngineVersion Condition="'$(RbtHtmlEngineVersion)' == ''">0.1.45</RbtHtmlEngineVersion>
+    <RbtRendererVersion Condition="'$(RbtRendererVersion)' == ''">0.1.19</RbtRendererVersion>
     <RbtTlsVersion Condition="'$(RbtTlsVersion)' == ''">0.3.0</RbtTlsVersion>
     <RbtHttpVersion Condition="'$(RbtHttpVersion)' == ''">0.2.1</RbtHttpVersion>
     <RbtWebRtcVersion Condition="'$(RbtWebRtcVersion)' == ''">0.1.0</RbtWebRtcVersion>
     <RbtGpuVersion Condition="'$(RbtGpuVersion)' == ''">0.3.3</RbtGpuVersion>
+    <RbtPlatformVersion Condition="'$(RbtPlatformVersion)' == ''">0.2.0</RbtPlatformVersion>
+    <RbtPlatformProject Condition="'$(RbtPlatformProject)' == '' And Exists('$(MSBuildThisFileDirectory)../rbt-platform/Rbt.Platform.fsproj')">$(MSBuildThisFileDirectory)../rbt-platform/Rbt.Platform.fsproj</RbtPlatformProject>
     <FSharpCoreImplicitPackageVersion>10.1.403</FSharpCoreImplicitPackageVersion>
   </PropertyGroup>
 </Project>

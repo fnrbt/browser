@@ -1810,7 +1810,8 @@ let executeQuerySlice (owner: Session) (request: ArraySegment<byte>) : QueryResp
         | Wire.RandomBytesQuery ->
             let count = Wire.readInt reader
             if count <= 0 || count > Wire.MaxRandomBytes then failwith "Invalid entropy request length"
-            let random = System.Security.Cryptography.RandomNumberGenerator.GetBytes(count)
+            let random = GC.AllocateUninitializedArray<byte> count
+            Platform.PlatformHost.fillRandom random 0 count
             writer.Byte 10
             body <- Some [ ArraySegment<byte>(random) ]
             Wire.writeInt writer 0

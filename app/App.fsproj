@@ -4,13 +4,12 @@
     <TargetFramework>net10.0</TargetFramework>
     <FSharpCoreImplicitPackageVersion>10.1.403</FSharpCoreImplicitPackageVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <RbtRendererVersion Condition="'$(RbtRendererVersion)' == ''">0.1.17</RbtRendererVersion>
+    <RbtRendererVersion Condition="'$(RbtRendererVersion)' == ''">0.1.19</RbtRendererVersion>
   </PropertyGroup>
   <ItemGroup>
     <!-- Key mapping -->
     <Compile Include="src/KeyMap.fs" />
     <Compile Include="src/Shell/Pointer.fs" />
-    <Compile Include="src/Shell/Xdnd.fs" />
     <!-- Browser chrome -->
     <Compile Include="src/Shell/TextField.fs" />
     <Compile Include="src/Shell/Controls.fs" />
@@ -81,7 +80,8 @@
   <ItemGroup>
     <PackageReference Include="Rbt.Renderer" Version="$(RbtRendererVersion)" Condition="'$(RbtRendererProject)' == ''" />
     <ProjectReference Include="$(RbtRendererProject)" Condition="'$(RbtRendererProject)' != ''" />
-    <PackageReference Include="Rbt.Platform" Version="0.1.0" />
+    <PackageReference Include="Rbt.Platform" Version="$(RbtPlatformVersion)" Condition="'$(RbtPlatformProject)' == ''" />
+    <ProjectReference Include="$(RbtPlatformProject)" Condition="'$(RbtPlatformProject)' != ''" />
     <PackageReference Include="Rbt.Wisp" Version="0.2.6-tk86.2" />
     <PackageReference Include="Rbt.Wisp.PdfView" Version="0.2.6-tk86.2" />
     <ProjectReference Include="../platform/Platform.fsproj" />

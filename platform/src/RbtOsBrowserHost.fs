@@ -17,6 +17,7 @@ open Fsssl.Connection
 open Platform.BrowserPlatform
 open Platform.SnapshotLoader
 open Rbt.Http.SyncClient
+open Rbt.Platform.Caps
 open Storage.BlockDevice
 open Storage.WebStorage
 open Storage.StorageEngine
@@ -767,3 +768,101 @@ let closeTab (host: BrowserHost) (tab: BrowserTab) =
         fetchBodyClear tab.FetchBodies
         tab.Closed <- true
         host.Tabs <- host.Tabs |> List.filter (fun t -> t.Id <> tab.Id)
+
+// =========================================================================
+// Rbt.Platform.Caps adapters (zero System.IO, shared across Linux & RBT-OS)
+// =========================================================================
+
+let private capErrorToString (err: CapError) : string =
+    match err with
+    | Denied -> "capability denied"
+    | Revoked -> "capability revoked"
+    | Closed -> "capability closed"
+    | NotAvailable -> "capability not available"
+    | WouldBlock -> "would block"
+    | InvalidArg msg -> "invalid argument: " + msg
+    | PolicyViolation msg -> "policy violation: " + msg
+    | Timeout -> "timeout"
+    | NotFound -> "not found"
+    | GestureRequired -> "user gesture required"
+    | IoError code -> "I/O error " + fmtInt code
+    | ProtocolError msg -> "protocol error: " + msg
+
+/// Build a pure-F# RawTcpConnector backed by Rbt.Platform.Caps.INetCap.
+let rawTcpConnectorFromNetCap (net: INetCap) : RawTcpConnector =
+    fun (host: string) (port: int) (_timeoutMs: int) ->
+        match net.ConnectTcp(host, port) with
+        | Error err -> Error (capErrorToString err)
+        | Ok stream ->
+            Ok { Send = fun buf off len ->
+                     match stream.WriteFrom(buf, off, len) with
+                     | Ok n -> Ok n
+                     | Error err -> Error (capErrorToString err)
+                 Recv = fun buf off len ->
+                     match stream.ReadInto(buf, off, len) with
+                     | Ok n -> Ok n
+                     | Error err -> Error (capErrorToString err)
+                 Close = fun () -> stream.Close() }
+
+/// Adapt an Rbt.Platform.Caps.IGpuSurfaceCap into Platform.BrowserPlatform.IBrowserWindow.
+let browserWindowFromGpuSurface (surface: IGpuSurfaceCap) (onSetTitle: string -> unit) : IBrowserWindow =
+    { new IBrowserWindow with
+        member _.Width = surface.Width
+        member _.Height = surface.Height
+        member _.PresentRgba (rgba: byte[]) (width: int) (height: int) (stride: int) =
+            if width > 0 && height > 0 && stride > 0 then
+                match surface.AcquireBackBuffer() with
+                | Error _ -> ()
+                | Ok buf ->
+                    let copyW = if width < buf.Width then width else buf.Width
+                    let copyH = if height < buf.Height then height else buf.Height
+                    let rowBytes = copyW * 4
+                    for y = 0 to copyH - 1 do
+                        let srcOff = y * stride
+                        let dstOff = buf.Offset + y * buf.Stride
+                        if srcOff >= 0 && srcOff + rowBytes <= rgba.Length && dstOff >= 0 && dstOff + rowBytes <= buf.Buffer.Length then
+                            for x = 0 to rowBytes - 1 do
+                                buf.Buffer.[dstOff + x] <- rgba.[srcOff + x]
+                    surface.PresentDamage(0, 0, copyW, copyH) |> ignore
+        member _.PollEvent() = 0
+        member _.SetTitle(title) = onSetTitle title }
+
+/// Adapt an Rbt.Platform.Caps.IPlatformEnv into Platform.BrowserPlatform.IBrowserEnvironment.
+let browserEnvFromPlatformEnv
+    (env: IPlatformEnv)
+#if !RBT
+    (httpNet: Rbt.Http.INetCapability)
+#endif
+    (vmHost: IDocumentVmHost)
+    (profileBlocks: unit -> BlockDeviceOps option)
+    (cacheBlocks: unit -> BlockDeviceOps option)
+    : IBrowserEnvironment =
+    { new IBrowserEnvironment with
+#if !RBT
+        member _.Net = httpNet
+#endif
+        member _.ProfileBlocks () = profileBlocks ()
+        member _.CacheBlocks () = cacheBlocks ()
+        member _.VmHost = vmHost
+        member _.Fonts () =
+            match env.Fonts with
+            | None -> [||]
+            | Some fonts ->
+                match fonts.ListFaces() with
+                | Error _ -> [||]
+                | Ok faces ->
+                    let out = ResizeArray<string * byte[]>(faces.Length)
+                    for info in faces do
+                        match fonts.OpenFaceSlice info.Handle with
+                        | Ok slice when slice.Length > 0 ->
+                            let data =
+                                if slice.Offset = 0 && slice.Length = slice.Buffer.Length then slice.Buffer
+                                else copyBytesSlice slice.Buffer slice.Offset slice.Length
+                            out.Add((info.Family, data))
+                        | _ -> ()
+                    out.ToArray()
+        member _.TrustAnchorsPem () = [||]
+        member _.NowMs () =
+            match env.ClockEntropy with
+            | Some ce -> ce.WallUnixNs() / 1_000_000L
+            | None -> 0L }
