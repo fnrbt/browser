@@ -159,6 +159,7 @@ type Document = {
     mutable ScrollbarProbe: ScrollbarProbeState option
     mutable LastScrollbarWidth: float
     mutable LastScrollbarBottom: float
+    mutable RootAndBodyFontFamilies: string list
     mutable LastContentExtent: (IncrementalLayout.MLayoutBox * float * float) option
     /// Non-None only after a paint-only layout patch succeeded and all changed boxes
     /// are safe for 2D partial repaint: (prevRoot, newRoot, docSpaceDirtyRect).
@@ -1439,6 +1440,7 @@ let create (host: Host) url html : Result<Document, string> =
         ScrollbarProbe = None
         LastScrollbarWidth = 0.0
         LastScrollbarBottom = 0.0
+        RootAndBodyFontFamilies = []
         LastContentExtent = None
         LastPaintOnlyPatch = None
         LastStyleRead = None
@@ -2559,7 +2561,15 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
                     Some (doc.LastScrollbarWidth, false, false)
                 | None when doc.Cache.Entries.Count = 0 && not doc.OverlayScrollbars
                             && doc.Factory.nextId > 512 ->
-                    match IncrementalLayout.rootScrollbarHint doc.StyleCache doc.Root doc.Sheet ctx width with
+                    let swHint, updatedStyleCache, rootBodyFonts =
+                        IncrementalLayout.rootScrollbarHintWithCache doc.StyleCache doc.Root doc.Sheet ctx width
+                    match updatedStyleCache with
+                    | Some sc ->
+                        doc.StyleCache <- Some sc
+                        doc.StyleCacheSheet <- Some doc.Sheet
+                    | None -> ()
+                    doc.RootAndBodyFontFamilies <- rootBodyFonts
+                    match swHint with
                     | ValueSome sw when sw > 0.0 && width > sw -> Some (sw, false, true)
                     | _ -> None
                 | _ -> None

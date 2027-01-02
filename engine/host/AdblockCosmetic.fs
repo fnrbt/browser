@@ -49,10 +49,7 @@ let private tryParseSelector (selectorText: string) : CssParser.Selector list op
 let private compileFilter (cf: CosmeticFilter) : CssParser.StyleSheetItem option =
     match tryParseSelector cf.SelectorText with
     | Some selectors ->
-        Some (CssParser.NormalRule {
-            Selectors = selectors
-            Declarations = hidingDeclarations
-        })
+        Some (CssParser.NormalRule (CssParser.makeRule selectors hidingDeclarations))
     | None -> None
 
 // ============================================================================

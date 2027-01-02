@@ -1319,6 +1319,13 @@ module private DocumentRuntime =
         let mutable needUiRounded = false
         let mutable needBold = false
         let mutable needItalic = false
+        let webFontFamilies = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+        let usedTags = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+        let usedClasses = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+        let usedIds = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+        let matchedNamedSeen = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+        let matchedNamed = System.Collections.Generic.List<string>(16)
+        let maxMatchedNamed = 32
         let scanGenerics (lo: string) =
             if lo.Contains("system-ui") then needSystemUi <- true
             if lo.Contains("ui-sans-serif") then needUiSans <- true
@@ -1331,6 +1338,212 @@ module private DocumentRuntime =
                 while idx >= 0 do
                     if idx < 5 || lo.Substring(idx - 5, 5) <> "sans-" then needSerif <- true
                     idx <- lo.IndexOf("serif", idx + 5)
+        let trimQuotes (s: string) =
+            let t = s.Trim()
+            if t.Length >= 2 && ((t.[0] = '"' && t.[t.Length - 1] = '"') || (t.[0] = '\'' && t.[t.Length - 1] = '\'')) then
+                t.Substring(1, t.Length - 2).Trim()
+            else t
+        let addNamedFamily (raw: string) =
+            let name = trimQuotes raw
+            if name.Length > 0 && name.Length <= 80 && matchedNamed.Count < maxMatchedNamed then
+                let lo = name.ToLowerInvariant()
+                scanGenerics lo
+                if not (webFontFamilies.Contains lo)
+                   && not (lo.Contains("emoji"))
+                   && not (lo.Contains("symbol"))
+                   && not (lo.Contains("dingbat"))
+                   && not (lo.Contains("var("))
+                   && not (lo.Contains("calc("))
+                   && not (lo.Contains("--"))
+                   && not (lo.Contains("/"))
+                   && not (lo.Contains(";"))
+                   && not (lo.Contains("{"))
+                   && not (lo.Contains("}"))
+                   && not (lo.[0] >= '0' && lo.[0] <= '9') then
+                    match lo with
+                    | "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+                    | "normal" | "none" | "auto" | "bold" | "bolder" | "lighter"
+                    | "italic" | "oblique" | "small-caps" | "condensed" | "expanded"
+                    | "sans-serif" | "serif" | "monospace" | "cursive" | "fantasy"
+                    | "system-ui" | "ui-sans-serif" | "ui-serif" | "ui-monospace"
+                    | "ui-rounded" | "math" | "fangsong" -> ()
+                    | _ ->
+                        if matchedNamedSeen.Add lo then
+                            matchedNamed.Add name
+        let addFamilyListText (raw: string) =
+            if not (System.String.IsNullOrEmpty raw) then
+                let len = raw.Length
+                let mutable start = 0
+                let mutable inQuote = '\000'
+                let mutable i = 0
+                while i <= len do
+                    if i = len then
+                        if i > start then addNamedFamily (raw.Substring(start, i - start))
+                    else
+                        let c = raw.[i]
+                        if inQuote <> '\000' then
+                            if c = '\\' && i + 1 < len then i <- i + 1
+                            elif c = inQuote then inQuote <- '\000'
+                        elif c = '"' || c = '\'' then
+                            inQuote <- c
+                        elif c = ',' then
+                            if i > start then addNamedFamily (raw.Substring(start, i - start))
+                            start <- i + 1
+                    i <- i + 1
+        let addFontShorthandText (raw: string) =
+            let lo = raw.ToLowerInvariant()
+            scanGenerics lo
+            if lo.Contains("bold") || lo.Contains("600") || lo.Contains("700") || lo.Contains("800") || lo.Contains("900") then
+                needBold <- true
+            if lo.Contains("italic") || lo.Contains("oblique") then
+                needItalic <- true
+            // Any comma-separated trailing entries are definitely family names.
+            let comma = raw.IndexOf(',')
+            if comma >= 0 && comma + 1 < raw.Length then
+                addFamilyListText (raw.Substring(comma + 1))
+        let collectFamiliesFromValue (isShorthand: bool) (value: CssParser.Value) =
+            let mutable valCur = value
+            let mutable unwrap = true
+            while unwrap do
+                match valCur with
+                | CssParser.WithUrlBase (_, inner) -> valCur <- inner
+                | _ -> unwrap <- false
+            match valCur with
+            | CssParser.Keyword kw ->
+                if isShorthand then addFontShorthandText kw
+                else addFamilyListText kw
+            | CssParser.Unresolved cvs ->
+                let buf = System.Text.StringBuilder()
+                let flush () =
+                    if buf.Length > 0 then
+                        addNamedFamily (buf.ToString())
+                        buf.Clear() |> ignore
+                for cv in cvs do
+                    match cv with
+                    | CssParser.CvIdent name ->
+                        if buf.Length > 0 then buf.Append(' ') |> ignore
+                        buf.Append(name) |> ignore
+                    | CssParser.CvString name ->
+                        flush ()
+                        addNamedFamily name
+                    | CssParser.CvDelim "," ->
+                        flush ()
+                    | CssParser.CvFunction _ ->
+                        flush ()
+                    | _ -> ()
+                flush ()
+            | _ -> ()
+        // 1. Collect @font-face webfont family names (to exclude from system prefetch).
+        let ffStack = System.Collections.Generic.Stack<CssParser.StyleSheetItem list>()
+        ffStack.Push(doc.Sheet)
+        while ffStack.Count > 0 do
+            let mutable cur = ffStack.Pop()
+            while not cur.IsEmpty do
+                match cur.Head with
+                | CssParser.FontFaceRule ff ->
+                    for d in ff.Declarations do
+                        if d.Property.Equals("font-family", System.StringComparison.OrdinalIgnoreCase) then
+                            match d.Value with
+                            | CssParser.Keyword kw ->
+                                let n = trimQuotes kw
+                                if n.Length > 0 then webFontFamilies.Add(n.ToLowerInvariant()) |> ignore
+                            | _ -> ()
+                | CssParser.MediaRule m -> ffStack.Push(m.Items)
+                | CssParser.SupportsRule s -> ffStack.Push(s.Items)
+                | CssParser.LayerRule l -> ffStack.Push(l.Items)
+                | CssParser.ContainerRule c -> ffStack.Push(c.Items)
+                | CssParser.ScopeRule s -> ffStack.Push(s.Items)
+                | _ -> ()
+                cur <- cur.Tail
+        // 2. Collect DOM tags, classes, ids, bold/italic/mono hints, and inline style font hints.
+        let inlineStyleHints = System.Collections.Generic.List<string>()
+        for KeyValue(_, node) in doc.Nodes do
+            match node.kind with
+            | MutableDom.ElementNode (tag, attrs, styles, _) ->
+                let tagLo = tag.ToLowerInvariant()
+                usedTags.Add tagLo |> ignore
+                match tagLo with
+                | "b" | "strong" | "th" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" -> needBold <- true
+                | "i" | "em" | "cite" | "var" -> needItalic <- true
+                | "code" | "pre" | "kbd" | "samp" | "tt" -> needMono <- true
+                | _ -> ()
+                match Map.tryFind "id" attrs with
+                | Some id when id.Length > 0 -> usedIds.Add(id.ToLowerInvariant()) |> ignore
+                | _ -> ()
+                match Map.tryFind "class" attrs with
+                | Some cls when cls.Length > 0 ->
+                    let parts = cls.Split([| ' '; '\t'; '\n'; '\r'; '\u000C' |], System.StringSplitOptions.RemoveEmptyEntries)
+                    for part in parts do
+                        usedClasses.Add(part.ToLowerInvariant()) |> ignore
+                | _ -> ()
+                match Map.tryFind "style" attrs with
+                | Some st when st.IndexOf("font", System.StringComparison.OrdinalIgnoreCase) >= 0 ->
+                    inlineStyleHints.Add st
+                | _ -> ()
+                if not styles.IsEmpty then
+                    match Map.tryFind "font-family" styles with
+                    | Some ff -> addFamilyListText ff
+                    | None -> ()
+                    match Map.tryFind "font" styles with
+                    | Some f -> addFontShorthandText f
+                    | None -> ()
+                    if not needBold then
+                        match Map.tryFind "font-weight" styles with
+                        | Some w ->
+                            let wl = w.ToLowerInvariant()
+                            if wl = "bold" || wl = "bolder" || wl = "600" || wl = "700" || wl = "800" || wl = "900" then
+                                needBold <- true
+                        | None -> ()
+                    if not needItalic then
+                        match Map.tryFind "font-style" styles with
+                        | Some s ->
+                            let sl = s.ToLowerInvariant()
+                            if sl.Contains("italic") || sl.Contains("oblique") then
+                                needItalic <- true
+                        | None -> ()
+            | _ -> ()
+        // Seed families already resolved for html and body (when cached from rootScrollbarHintWithCache).
+        for fam in doc.RootAndBodyFontFamilies do
+            addNamedFamily fam
+        // Parse inline style attributes that contain "font".
+        for st in inlineStyleHints do
+            let decls = CssParser.parseInlineDeclarations st
+            for d in decls do
+                let p = d.Property.ToLowerInvariant()
+                if p = "font-family" then collectFamiliesFromValue false d.Value
+                elif p = "font" then collectFamiliesFromValue true d.Value
+                elif p = "font-weight" && not needBold then
+                    match d.Value with
+                    | CssParser.Keyword kw ->
+                        let lo = kw.ToLowerInvariant()
+                        if lo = "bold" || lo = "bolder" || lo = "600" || lo = "700" || lo = "800" || lo = "900" then
+                            needBold <- true
+                    | _ -> ()
+                elif p = "font-style" && not needItalic then
+                    match d.Value with
+                    | CssParser.Keyword kw ->
+                        let lo = kw.ToLowerInvariant()
+                        if lo.Contains("italic") || lo.Contains("oblique") then
+                            needItalic <- true
+                    | _ -> ()
+        // 3. Match author stylesheet rules without forcing lazy decls on non-matching/non-font rules.
+        let rec selectorRightmostMatchesDom (sel: CssParser.Selector) : bool =
+            match sel with
+            | CssParser.Combined (_, _, right) -> selectorRightmostMatchesDom right
+            | CssParser.Compound (left, right) ->
+                selectorRightmostMatchesDom left && selectorRightmostMatchesDom right
+            | CssParser.Element tag -> usedTags.Contains(tag.ToLowerInvariant())
+            | CssParser.Class cls -> usedClasses.Contains(cls.ToLowerInvariant())
+            | CssParser.Id id -> usedIds.Contains(id.ToLowerInvariant())
+            | CssParser.Universal -> true
+            | CssParser.Attribute _ -> true
+            | CssParser.WithPseudoClass (_, CssParser.Root) -> true
+            | CssParser.WithPseudoClass (inner, CssParser.Is sels)
+            | CssParser.WithPseudoClass (inner, CssParser.Where sels) ->
+                selectorRightmostMatchesDom inner && (sels.IsEmpty || List.exists selectorRightmostMatchesDom sels)
+            | CssParser.WithPseudoClass (inner, _) -> selectorRightmostMatchesDom inner
+            | CssParser.WithPseudoElement (inner, _) -> selectorRightmostMatchesDom inner
+            | CssParser.WithAttribute (inner, _, _, _) -> selectorRightmostMatchesDom inner
         let mutable authorSheet = doc.Sheet
         let mutable skipUa = Cascade.documentUaRuleCount
         while skipUa > 0 && not authorSheet.IsEmpty do
@@ -1346,94 +1559,42 @@ module private DocumentRuntime =
                 itemCur <- itemCur.Tail
                 match item with
                 | CssParser.NormalRule r ->
-                    for d in r.Declarations do
-                        let prop = d.Property
-                        let plen = prop.Length
-                        let allGenerics = needSerif && needMono && needSystemUi && needUiSans && needUiSerif && needUiMono && needUiRounded
-                        if (plen = 4 || plen = 10 || plen = 11) && (prop.[0] = 'f' || prop.[0] = 'F') then
-                            let p = prop.ToLowerInvariant()
-                            if (p = "font-family" && not allGenerics)
-                               || (p = "font" && not (allGenerics && needBold && needItalic)) then
-                                let mutable valCur = d.Value
-                                let mutable unwrap = true
-                                while unwrap do
-                                    match valCur with
-                                    | CssParser.WithUrlBase (_, inner) -> valCur <- inner
-                                    | _ -> unwrap <- false
-                                match valCur with
-                                | CssParser.Keyword kw ->
-                                    let lo = kw.ToLowerInvariant()
-                                    scanGenerics lo
-                                    if p = "font" then
-                                        if lo.Contains("bold") || lo.Contains("600") || lo.Contains("700") || lo.Contains("800") || lo.Contains("900") then
+                    if CssParser.ruleDeclContainsAsciiCI r "font"
+                       && (r.Selectors |> List.exists selectorRightmostMatchesDom) then
+                        for d in r.Declarations do
+                            let prop = d.Property
+                            let plen = prop.Length
+                            if (plen = 4 || plen = 10 || plen = 11) && (prop.[0] = 'f' || prop.[0] = 'F') then
+                                let p = prop.ToLowerInvariant()
+                                if p = "font-family" then
+                                    collectFamiliesFromValue false d.Value
+                                elif p = "font" then
+                                    collectFamiliesFromValue true d.Value
+                                elif p = "font-weight" && not needBold then
+                                    match d.Value with
+                                    | CssParser.Keyword kw ->
+                                        let lo = kw.ToLowerInvariant()
+                                        if lo = "bold" || lo = "bolder" || lo = "600" || lo = "700" || lo = "800" || lo = "900" then
                                             needBold <- true
+                                    | _ -> ()
+                                elif p = "font-style" && not needItalic then
+                                    match d.Value with
+                                    | CssParser.Keyword kw ->
+                                        let lo = kw.ToLowerInvariant()
                                         if lo.Contains("italic") || lo.Contains("oblique") then
                                             needItalic <- true
-                                | CssParser.Unresolved cvs ->
-                                    for cv in cvs do
-                                        let s =
-                                            match cv with
-                                            | CssParser.CvIdent name -> name
-                                            | CssParser.CvString name -> name
-                                            | _ -> null
-                                        if not (isNull s) && s.Length > 0 then
-                                            scanGenerics (s.ToLowerInvariant())
-                                | _ -> ()
-                            elif p = "font-weight" && not needBold then
-                                match d.Value with
-                                | CssParser.Keyword kw ->
-                                    let lo = kw.ToLowerInvariant()
-                                    if lo = "bold" || lo = "bolder" || lo = "600" || lo = "700" || lo = "800" || lo = "900" then
-                                        needBold <- true
-                                | _ -> ()
-                            elif p = "font-style" && not needItalic then
-                                match d.Value with
-                                | CssParser.Keyword kw ->
-                                    let lo = kw.ToLowerInvariant()
-                                    if lo.Contains("italic") || lo.Contains("oblique") then
-                                        needItalic <- true
-                                | _ -> ()
-                        elif not allGenerics && plen > 2 && prop.[0] = '-' && prop.[1] = '-' then
-                            let p = prop.ToLowerInvariant()
-                            if p.Contains("font") || p.Contains("family") then
-                                let mutable valCur = d.Value
-                                let mutable unwrap = true
-                                while unwrap do
-                                    match valCur with
-                                    | CssParser.WithUrlBase (_, inner) -> valCur <- inner
-                                    | _ -> unwrap <- false
-                                match valCur with
-                                | CssParser.Keyword kw -> scanGenerics (kw.ToLowerInvariant())
-                                | CssParser.Unresolved cvs ->
-                                    for cv in cvs do
-                                        let s =
-                                            match cv with
-                                            | CssParser.CvIdent name -> name
-                                            | CssParser.CvString name -> name
-                                            | _ -> null
-                                        if not (isNull s) && s.Length > 0 then
-                                            scanGenerics (s.ToLowerInvariant())
-                                | _ -> ()
+                                    | _ -> ()
+                            elif plen > 2 && prop.[0] = '-' && prop.[1] = '-' then
+                                let p = prop.ToLowerInvariant()
+                                if p.Contains("font") || p.Contains("family") then
+                                    collectFamiliesFromValue false d.Value
                 | CssParser.MediaRule m -> stack.Push(m.Items)
                 | CssParser.SupportsRule s -> stack.Push(s.Items)
                 | CssParser.LayerRule l -> stack.Push(l.Items)
                 | CssParser.ContainerRule c -> stack.Push(c.Items)
                 | CssParser.ScopeRule s -> stack.Push(s.Items)
                 | _ -> ()
-            if needSerif && needMono && needSystemUi && needUiSans && needUiSerif && needUiMono && needUiRounded && needBold && needItalic then
-                stack.Clear()
-        if not (needBold && needItalic && needMono) then
-            for KeyValue(_, node) in doc.Nodes do
-                if not (needBold && needItalic && needMono) then
-                    match node.kind with
-                    | MutableDom.ElementNode (tag, _, _, _) ->
-                        match tag with
-                        | "b" | "strong" | "th" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" -> needBold <- true
-                        | "i" | "em" | "cite" | "var" -> needItalic <- true
-                        | "code" | "pre" | "kbd" | "samp" | "tt" -> needMono <- true
-                        | _ -> ()
-                    | _ -> ()
-        // Always keep sans-serif 400 + 700 when nextId > 2048.
+        // Always keep sans-serif 400 + 700.
         Fonts.resolvedFace [ "DejaVu Sans"; "sans-serif" ] 400 false |> ignore
         Fonts.resolvedFace [ "sans-serif" ] 700 false |> ignore
         if needSystemUi then
@@ -1460,6 +1621,10 @@ module private DocumentRuntime =
         if needItalic then
             Fonts.resolvedFace [ "sans-serif" ] 400 true |> ignore
             if needBold then Fonts.resolvedFace [ "sans-serif" ] 700 true |> ignore
+        for fam in matchedNamed do
+            Fonts.resolvedFace [ fam ] 400 false |> ignore
+            if needBold then Fonts.resolvedFace [ fam ] 700 false |> ignore
+            if needItalic then Fonts.resolvedFace [ fam ] 400 true |> ignore
 
     let layoutForFrame (doc: VmDocument.Document) =
         // Resize callbacks can change the title or stylesheet before this frame
@@ -1485,7 +1650,7 @@ module private DocumentRuntime =
             // queue only the referenced generic stacks/variants before the probe,
             // in one host batch. nextId estimates tree size without a traversal;
             // it only controls prefetch. The probe still settles any other faces it discovers.
-            if doc.Cache.Entries.Count = 0 && doc.Factory.nextId > 2048
+            if doc.Cache.Entries.Count = 0 && doc.Factory.nextId > 512
                && not doc.PendingFonts then
                 prefetchDocumentSystemFonts doc
                 if Fonts.hasPending doc.Fonts then settleProbeFonts doc |> ignore
