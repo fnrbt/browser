@@ -245,6 +245,7 @@ module private DocumentRuntime =
         Height: float
         Scale: float
         Epoch: int64
+        FontGeneration: int
         BandIdx: int
         PaintedMinY: float
         PaintedMaxY: float
@@ -986,7 +987,9 @@ module private DocumentRuntime =
         fonts.Generation <> genBefore
 
     let settleFonts doc =
-        if deliverFonts doc then VmDocument.invalidateFontLayout doc
+        if deliverFonts doc then
+            bumpPaintEpoch ()
+            VmDocument.invalidateFontLayout doc
 
     /// Deliver the completions that have arrived into the document's store before layout or
     /// at a checkpoint. The store keys URLs as authored; resolve them against the base here.
@@ -1309,10 +1312,25 @@ module private DocumentRuntime =
     let private prefetchDocumentSystemFonts (doc: VmDocument.Document) =
         let mutable needSerif = false
         let mutable needMono = false
+        let mutable needSystemUi = false
         let mutable needUiSans = false
+        let mutable needUiSerif = false
         let mutable needUiMono = false
+        let mutable needUiRounded = false
         let mutable needBold = false
         let mutable needItalic = false
+        let scanGenerics (lo: string) =
+            if lo.Contains("system-ui") then needSystemUi <- true
+            if lo.Contains("ui-sans-serif") then needUiSans <- true
+            if lo.Contains("ui-serif") then needUiSerif <- true
+            if lo.Contains("ui-monospace") then needUiMono <- true
+            if lo.Contains("ui-rounded") then needUiRounded <- true
+            if lo.Contains("monospace") then needMono <- true
+            if lo.Contains("serif") then
+                let mutable idx = lo.IndexOf("serif")
+                while idx >= 0 do
+                    if idx < 5 || lo.Substring(idx - 5, 5) <> "sans-" then needSerif <- true
+                    idx <- lo.IndexOf("serif", idx + 5)
         let mutable authorSheet = doc.Sheet
         let mutable skipUa = Cascade.documentUaRuleCount
         while skipUa > 0 && not authorSheet.IsEmpty do
@@ -1331,10 +1349,11 @@ module private DocumentRuntime =
                     for d in r.Declarations do
                         let prop = d.Property
                         let plen = prop.Length
+                        let allGenerics = needSerif && needMono && needSystemUi && needUiSans && needUiSerif && needUiMono && needUiRounded
                         if (plen = 4 || plen = 10 || plen = 11) && (prop.[0] = 'f' || prop.[0] = 'F') then
                             let p = prop.ToLowerInvariant()
-                            if (p = "font-family" && not (needSerif && needMono && needUiSans && needUiMono))
-                               || (p = "font" && not (needSerif && needMono && needUiSans && needUiMono && needBold && needItalic)) then
+                            if (p = "font-family" && not allGenerics)
+                               || (p = "font" && not (allGenerics && needBold && needItalic)) then
                                 let mutable valCur = d.Value
                                 let mutable unwrap = true
                                 while unwrap do
@@ -1344,14 +1363,7 @@ module private DocumentRuntime =
                                 match valCur with
                                 | CssParser.Keyword kw ->
                                     let lo = kw.ToLowerInvariant()
-                                    if lo.Contains("ui-sans-serif") then needUiSans <- true
-                                    if lo.Contains("ui-monospace") then needUiMono <- true
-                                    if lo.Contains("monospace") then needMono <- true
-                                    if lo.Contains("serif") then
-                                        let mutable idx = lo.IndexOf("serif")
-                                        while idx >= 0 do
-                                            if idx < 5 || lo.Substring(idx - 5, 5) <> "sans-" then needSerif <- true
-                                            idx <- lo.IndexOf("serif", idx + 5)
+                                    scanGenerics lo
                                     if p = "font" then
                                         if lo.Contains("bold") || lo.Contains("600") || lo.Contains("700") || lo.Contains("800") || lo.Contains("900") then
                                             needBold <- true
@@ -1365,15 +1377,7 @@ module private DocumentRuntime =
                                             | CssParser.CvString name -> name
                                             | _ -> null
                                         if not (isNull s) && s.Length > 0 then
-                                            let lo = s.ToLowerInvariant()
-                                            if lo.Contains("ui-sans-serif") then needUiSans <- true
-                                            if lo.Contains("ui-monospace") then needUiMono <- true
-                                            if lo.Contains("monospace") then needMono <- true
-                                            if lo.Contains("serif") then
-                                                let mutable idx = lo.IndexOf("serif")
-                                                while idx >= 0 do
-                                                    if idx < 5 || lo.Substring(idx - 5, 5) <> "sans-" then needSerif <- true
-                                                    idx <- lo.IndexOf("serif", idx + 5)
+                                            scanGenerics (s.ToLowerInvariant())
                                 | _ -> ()
                             elif p = "font-weight" && not needBold then
                                 match d.Value with
@@ -1389,13 +1393,34 @@ module private DocumentRuntime =
                                     if lo.Contains("italic") || lo.Contains("oblique") then
                                         needItalic <- true
                                 | _ -> ()
+                        elif not allGenerics && plen > 2 && prop.[0] = '-' && prop.[1] = '-' then
+                            let p = prop.ToLowerInvariant()
+                            if p.Contains("font") || p.Contains("family") then
+                                let mutable valCur = d.Value
+                                let mutable unwrap = true
+                                while unwrap do
+                                    match valCur with
+                                    | CssParser.WithUrlBase (_, inner) -> valCur <- inner
+                                    | _ -> unwrap <- false
+                                match valCur with
+                                | CssParser.Keyword kw -> scanGenerics (kw.ToLowerInvariant())
+                                | CssParser.Unresolved cvs ->
+                                    for cv in cvs do
+                                        let s =
+                                            match cv with
+                                            | CssParser.CvIdent name -> name
+                                            | CssParser.CvString name -> name
+                                            | _ -> null
+                                        if not (isNull s) && s.Length > 0 then
+                                            scanGenerics (s.ToLowerInvariant())
+                                | _ -> ()
                 | CssParser.MediaRule m -> stack.Push(m.Items)
                 | CssParser.SupportsRule s -> stack.Push(s.Items)
                 | CssParser.LayerRule l -> stack.Push(l.Items)
                 | CssParser.ContainerRule c -> stack.Push(c.Items)
                 | CssParser.ScopeRule s -> stack.Push(s.Items)
                 | _ -> ()
-            if needSerif && needMono && needUiSans && needUiMono && needBold && needItalic then
+            if needSerif && needMono && needSystemUi && needUiSans && needUiSerif && needUiMono && needUiRounded && needBold && needItalic then
                 stack.Clear()
         if not (needBold && needItalic && needMono) then
             for KeyValue(_, node) in doc.Nodes do
@@ -1411,9 +1436,17 @@ module private DocumentRuntime =
         // Always keep sans-serif 400 + 700 when nextId > 2048.
         Fonts.resolvedFace [ "DejaVu Sans"; "sans-serif" ] 400 false |> ignore
         Fonts.resolvedFace [ "sans-serif" ] 700 false |> ignore
+        if needSystemUi then
+            Fonts.resolvedFace [ "system-ui" ] 400 false |> ignore
+            if needBold then Fonts.resolvedFace [ "system-ui" ] 700 false |> ignore
+            if needItalic then Fonts.resolvedFace [ "system-ui" ] 400 true |> ignore
         if needUiSans then
             Fonts.resolvedFace [ "ui-sans-serif" ] 400 false |> ignore
             if needBold then Fonts.resolvedFace [ "ui-sans-serif" ] 700 false |> ignore
+        if needUiSerif then
+            Fonts.resolvedFace [ "ui-serif" ] 400 false |> ignore
+        if needUiRounded then
+            Fonts.resolvedFace [ "ui-rounded" ] 400 false |> ignore
         if needUiMono then
             Fonts.resolvedFace [ "ui-monospace" ] 400 false |> ignore
         if needMono then
@@ -1492,6 +1525,7 @@ module private DocumentRuntime =
                      && prev.Height = height
                      && prev.Scale = doc.LastScale
                      && prev.Epoch = paintEpoch
+                     && prev.FontGeneration = doc.Fonts.Generation
                      && coversViewport prev
                      && not doc.ResourcesDirty ->
                 Some prev
@@ -1635,6 +1669,9 @@ module private DocumentRuntime =
                         Some (dx0, dy0, dx1 - dx0, dy1 - dy0)
                     else None
                 | _ -> None
+            let useBand = scrollY >= paintMinY && scrollY + height <= paintMaxY
+            let actualMinY = if useBand then paintMinY else scrollY - height * 0.5
+            let actualMaxY = if useBand then paintMaxY else scrollY + height * 1.5
             let mutable usedDamagePatch = false
             let ops =
                 try
@@ -1667,17 +1704,12 @@ module private DocumentRuntime =
                                 if dw <= 0.0 || dh <= 0.0 then []
                                 else Paint.paintWithStackingClipRect dx dy (dx + dw) (dy + dh) stacking root
                             if Paint.usedScrollDependentBackground then
-                                bgOps @ Paint.paintWithStackingViewport paintMinY paintMaxY stacking root
+                                bgOps @ Paint.paintWithStackingViewport actualMinY actualMaxY stacking root
                             else
                                 usedDamagePatch <- true
                                 [ DrawOp.DamagePatch(dx, dy, dw, dh, background, patchOps) ]
                         | None ->
-                            let painted =
-                                if preReady then
-                                    Paint.paintWithStackingViewport paintMinY paintMaxY stacking root
-                                else
-                                    Paint.paintWithStackingViewport (scrollY - height * 0.5) (scrollY + height * 1.5) stacking root
-                            bgOps @ painted
+                            bgOps @ Paint.paintWithStackingViewport actualMinY actualMaxY stacking root
                     scrollDepBg <- scrollDepBg || Paint.usedScrollDependentBackground
                     result
                 finally
@@ -1693,8 +1725,8 @@ module private DocumentRuntime =
                     Paint.selectionTextOffsets <- oldTextOffsets
                     Paint.styleOverrides <- oldStyleOverrides
                     Paint.topLayer <- []
-            if preReady && not scrollDepBg then
-                lastPatchDepth <- if usedDamagePatch then lastPatchDepth + 1 else 0
+            if not scrollDepBg then
+                lastPatchDepth <- if preReady && usedDamagePatch then lastPatchDepth + 1 else 0
                 lastFramePaint <-
                     Some { Root = root
                            Selection = doc.Selection
@@ -1704,9 +1736,10 @@ module private DocumentRuntime =
                            Height = height
                            Scale = doc.LastScale
                            Epoch = paintEpoch
+                           FontGeneration = doc.Fonts.Generation
                            BandIdx = bandIdx
-                           PaintedMinY = paintMinY
-                           PaintedMaxY = paintMaxY
+                           PaintedMinY = actualMinY
+                           PaintedMaxY = actualMaxY
                            TotalW = totalW
                            TotalH = totalH
                            Background = background
