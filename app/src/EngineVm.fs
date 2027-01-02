@@ -224,6 +224,19 @@ let private installPacksThin () =
     Js.IR.Backend.registerPackName "fsharp"
     Js.IR.Backend.installLazy "javascript" (fun () -> Js.JavaScriptBackend.Pack.pack)
 
+let private withTemporaryEnvVars (vars: (string * string option) list) (f: unit -> 'T) : 'T =
+    let saved =
+        vars
+        |> List.map (fun (name, value) ->
+            let prev = Environment.GetEnvironmentVariable name
+            Environment.SetEnvironmentVariable(name, defaultArg value null)
+            name, prev)
+    try
+        f ()
+    finally
+        for name, prev in saved do
+            Environment.SetEnvironmentVariable(name, prev)
+
 /// Build step (app/App.fsproj, target EngineSnapshot): the runtime and the browser installers under
 /// both packs, then the engine's entry point compiled by the FCS front-end loaded from
 /// `compilerDll`, all saved in the VM engine's snapshot.
@@ -234,100 +247,109 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
     for var in [ "JS_GC_STRESS"; "JS_GC_STRESS_FULL"; "JS_GC_POISON"
                  "JS_SNAPSHOT_LOAD"; "JS_SNAPSHOT_SAVE"; "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_ALLOW_STALE"; "JS_SNAPSHOT_REQUIRED" ] do
         Environment.SetEnvironmentVariable(var, null)
-    installPacks ()
-    let snapPath, (installerThunks, addr, tRuntime, tEngine) =
-        Js.Program.buildRuntimeSnapshotAtomically (requiredThunkLabels ()) (fun () ->
-            let _, installerThunks = App.BrowserDomBridge.prepareRuntimeSnapshot ()
-            App.EngineVmHost.install ()
-            Js.Compile.Compile.compileCurriedCallbackExport (Js.Program.ensureJitInitialized()) "fsharp_js_export"
-            for count in 0 .. 6 do
-                Js.Compile.Compile.compileFixedArityCallbackExport (Js.Program.ensureJitInitialized()) (sprintf "fsharp_js_export%d" count) count
-            // The VM uses the same immutable-chain builder as the browser's runtime,
-            // but never creates a managed DOM to service document queries.
-            App.BrowserDomBridge.registerSharedBufferPrimitiveBuiltins (Js.Program.ensureJitInitialized())
-            let tRuntime = sw.ElapsedMilliseconds
-            // Resolve the compiler's own dependencies from its directory; shared assemblies
-            // are the app's, already loaded.
-            let compilerDir = Path.GetDirectoryName(Path.GetFullPath compilerDll)
-            AppDomain.CurrentDomain.add_AssemblyResolve(ResolveEventHandler(fun _ args ->
-                let candidate = Path.Combine(compilerDir, AssemblyName(args.Name).Name + ".dll")
-                if File.Exists candidate then Assembly.LoadFrom candidate else null))
-            let compiler = Assembly.LoadFrom(Path.GetFullPath compilerDll)
-            let compileEntry = compiler.GetType("Browser.EngineCompiler").GetMethod("compileEntryForSnapshot")
-            let documentAddr = compileEntry.Invoke(null, [| box (engineSources repoRoot); box "documentMain" |]) :?> int64
-            let tEngine = sw.ElapsedMilliseconds - tRuntime
-            let jit = Js.Program.ensureJitInitialized ()
-            let strCompletionEntry = Js.Program.prepareProgramStringCompletionThunkForSnapshot jit
-            Js.Program.recaptureRuntimeImageForCurrentWorld ()
-            let thunks =
-                let existing = Js.Program.tryGetLoadedRuntimeThunkAddresses () |> Option.defaultValue [||]
-                Array.append existing [| documentDispatchLabel, documentAddr; strCompletionEntry |]
-            // Keep RuntimeImage clean for the static oracle self-test, and separately
-            // pre-bake the full browser QuoteLang runtime world + DOM bindings into BrowserRuntimeImage.
-            Js.Program.newWorldFromRuntimeImage ()
-            App.BrowserDomBridge.captureBrowserRuntimeGlobalsIntoCurrentWorld jit
-            let prebakeThunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint documentAddr)
-            let prebakeReq = encodeRequest (fun w -> w.Byte 9)
-            Browser.SharedMemory.setEngineInput prebakeReq
-            let prebakeChain =
-                try Js.Compile.Compile.runWithHeapNamed documentDispatchLabel prebakeThunk
-                finally Browser.SharedMemory.setEngineInput [||]
-            if prebakeChain <= 0L || prebakeChain > int64 Int32.MaxValue then
-                failwithf "engine snapshot prebake (op 9) returned invalid chain %d" prebakeChain
-            let prebakeResp =
-                try
-                    match Browser.SharedMemory.readImmutableBufferChain (int prebakeChain) with
-                    | Some bytes -> bytes
-                    | None -> failwithf "engine snapshot prebake (op 9) chain %d disappeared" prebakeChain
-                finally
-                    Browser.SharedMemory.releaseImmutableBufferChain (int prebakeChain) |> ignore
-            if prebakeResp.Length = 0 || prebakeResp.[0] <> 0uy then
-                let detail =
-                    if prebakeResp.Length > 1 && prebakeResp.[0] = 2uy then
-                        let mutable pos = 1
-                        let r : Browser.VmWire.Reader =
-                            { Byte = fun () ->
-                                let v = int prebakeResp.[pos]
-                                pos <- pos + 1
-                                v
-                              Remaining = fun () -> prebakeResp.Length - pos
-                              ReadBytes = fun count ->
-                                let s = Array.zeroCreate<byte> count
-                                if count > 0 then
-                                    Array.Copy(prebakeResp, pos, s, 0, count)
-                                    pos <- pos + count
-                                s
-                              ReadString = fun count ->
-                                let s = Browser.VmWire.readUtf16FromBytes prebakeResp pos count
-                                pos <- pos + count * 2
-                                s }
-                        Browser.VmWire.readString r
-                    else sprintf "status=%s" (if prebakeResp.Length = 0 then "<empty>" else string prebakeResp.[0])
-                failwithf "engine snapshot prebake (op 9) failed: %s" detail
-            Js.Program.captureBrowserRuntimeImage ()
-            Js.Program.newWorldFromRuntimeImage ()
-            // Save before running the entry: the self-test must not change the image being published.
-            Js.Program.saveRuntimeSnapshotWithQuoteLangExtension jit thunks
-            let html = "<p>self test</p>"
-            let css = "p { color: red; margin: 10vh 10vw }"
-            Browser.StaticRender.installOracleHost ()
-            let expected = Browser.StaticRender.toText (Browser.StaticRender.renderDocument html css 200.0 100.0)
-            if String.IsNullOrWhiteSpace expected || expected.StartsWith("!exception", StringComparison.Ordinal) then
-                failwithf "engine snapshot self-test: invalid .NET oracle output: %s" expected
-            let thunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint documentAddr)
-            let text =
-                match runStaticOracle thunk html css 200 100 with
-                | Ok (displayList, _) -> displayList
-                | Error why -> failwithf "engine snapshot self-test: %s" why
-            if String.IsNullOrWhiteSpace text || text.StartsWith("!exception", StringComparison.Ordinal) then
-                failwithf "engine snapshot self-test: invalid VM output: %s" text
-            if text <> expected then
-                failwithf "engine snapshot self-test: VM output differs from .NET oracle\nVM: %s\n.NET: %s" text expected
-            printfn "[engine-snapshot] self-test matched .NET oracle (%d ops)" (text.Split('\n').Length)
-            installerThunks, documentAddr, tRuntime, tEngine)
-    printfn "[engine-snapshot] ready %s: %d installer thunks, engine dispatch 0x%X; runtime+installers %d ms, engine (FCS) %d ms"
-        snapPath installerThunks addr tRuntime tEngine
-    0
+    // Pin x86-64 ISA extensions off unless explicitly overridden by the user so saved snapshots stay portable.
+    let portabilityEnvVars =
+        [ "RBT_X64_BMI1"; "RBT_X64_BMI2"; "RBT_X64_LZCNT" ]
+        |> List.choose (fun name ->
+            if String.IsNullOrEmpty(Environment.GetEnvironmentVariable name) then
+                Some (name, Some "0")
+            else
+                None)
+    withTemporaryEnvVars portabilityEnvVars (fun () ->
+        installPacks ()
+        let snapPath, (installerThunks, addr, tRuntime, tEngine) =
+            Js.Program.buildRuntimeSnapshotAtomically (requiredThunkLabels ()) (fun () ->
+                let _, installerThunks = App.BrowserDomBridge.prepareRuntimeSnapshot ()
+                App.EngineVmHost.install ()
+                Js.Compile.Compile.compileCurriedCallbackExport (Js.Program.ensureJitInitialized()) "fsharp_js_export"
+                for count in 0 .. 6 do
+                    Js.Compile.Compile.compileFixedArityCallbackExport (Js.Program.ensureJitInitialized()) (sprintf "fsharp_js_export%d" count) count
+                // The VM uses the same immutable-chain builder as the browser's runtime,
+                // but never creates a managed DOM to service document queries.
+                App.BrowserDomBridge.registerSharedBufferPrimitiveBuiltins (Js.Program.ensureJitInitialized())
+                let tRuntime = sw.ElapsedMilliseconds
+                // Resolve the compiler's own dependencies from its directory; shared assemblies
+                // are the app's, already loaded.
+                let compilerDir = Path.GetDirectoryName(Path.GetFullPath compilerDll)
+                AppDomain.CurrentDomain.add_AssemblyResolve(ResolveEventHandler(fun _ args ->
+                    let candidate = Path.Combine(compilerDir, AssemblyName(args.Name).Name + ".dll")
+                    if File.Exists candidate then Assembly.LoadFrom candidate else null))
+                let compiler = Assembly.LoadFrom(Path.GetFullPath compilerDll)
+                let compileEntry = compiler.GetType("Browser.EngineCompiler").GetMethod("compileEntryForSnapshot")
+                let documentAddr = compileEntry.Invoke(null, [| box (engineSources repoRoot); box "documentMain" |]) :?> int64
+                let tEngine = sw.ElapsedMilliseconds - tRuntime
+                let jit = Js.Program.ensureJitInitialized ()
+                let strCompletionEntry = Js.Program.prepareProgramStringCompletionThunkForSnapshot jit
+                Js.Program.recaptureRuntimeImageForCurrentWorld ()
+                let thunks =
+                    let existing = Js.Program.tryGetLoadedRuntimeThunkAddresses () |> Option.defaultValue [||]
+                    Array.append existing [| documentDispatchLabel, documentAddr; strCompletionEntry |]
+                // Keep RuntimeImage clean for the static oracle self-test, and separately
+                // pre-bake the full browser QuoteLang runtime world + DOM bindings into BrowserRuntimeImage.
+                Js.Program.newWorldFromRuntimeImage ()
+                App.BrowserDomBridge.captureBrowserRuntimeGlobalsIntoCurrentWorld jit
+                let prebakeThunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint documentAddr)
+                let prebakeReq = encodeRequest (fun w -> w.Byte 9)
+                Browser.SharedMemory.setEngineInput prebakeReq
+                let prebakeChain =
+                    try Js.Compile.Compile.runWithHeapNamed documentDispatchLabel prebakeThunk
+                    finally Browser.SharedMemory.setEngineInput [||]
+                if prebakeChain <= 0L || prebakeChain > int64 Int32.MaxValue then
+                    failwithf "engine snapshot prebake (op 9) returned invalid chain %d" prebakeChain
+                let prebakeResp =
+                    try
+                        match Browser.SharedMemory.readImmutableBufferChain (int prebakeChain) with
+                        | Some bytes -> bytes
+                        | None -> failwithf "engine snapshot prebake (op 9) chain %d disappeared" prebakeChain
+                    finally
+                        Browser.SharedMemory.releaseImmutableBufferChain (int prebakeChain) |> ignore
+                if prebakeResp.Length = 0 || prebakeResp.[0] <> 0uy then
+                    let detail =
+                        if prebakeResp.Length > 1 && prebakeResp.[0] = 2uy then
+                            let mutable pos = 1
+                            let r : Browser.VmWire.Reader =
+                                { Byte = fun () ->
+                                    let v = int prebakeResp.[pos]
+                                    pos <- pos + 1
+                                    v
+                                  Remaining = fun () -> prebakeResp.Length - pos
+                                  ReadBytes = fun count ->
+                                    let s = Array.zeroCreate<byte> count
+                                    if count > 0 then
+                                        Array.Copy(prebakeResp, pos, s, 0, count)
+                                        pos <- pos + count
+                                    s
+                                  ReadString = fun count ->
+                                    let s = Browser.VmWire.readUtf16FromBytes prebakeResp pos count
+                                    pos <- pos + count * 2
+                                    s }
+                            Browser.VmWire.readString r
+                        else sprintf "status=%s" (if prebakeResp.Length = 0 then "<empty>" else string prebakeResp.[0])
+                    failwithf "engine snapshot prebake (op 9) failed: %s" detail
+                Js.Program.captureBrowserRuntimeImage ()
+                Js.Program.newWorldFromRuntimeImage ()
+                // Save before running the entry: the self-test must not change the image being published.
+                Js.Program.saveRuntimeSnapshotWithQuoteLangExtension jit thunks
+                let html = "<p>self test</p>"
+                let css = "p { color: red; margin: 10vh 10vw }"
+                Browser.StaticRender.installOracleHost ()
+                let expected = Browser.StaticRender.toText (Browser.StaticRender.renderDocument html css 200.0 100.0)
+                if String.IsNullOrWhiteSpace expected || expected.StartsWith("!exception", StringComparison.Ordinal) then
+                    failwithf "engine snapshot self-test: invalid .NET oracle output: %s" expected
+                let thunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint documentAddr)
+                let text =
+                    match runStaticOracle thunk html css 200 100 with
+                    | Ok (displayList, _) -> displayList
+                    | Error why -> failwithf "engine snapshot self-test: %s" why
+                if String.IsNullOrWhiteSpace text || text.StartsWith("!exception", StringComparison.Ordinal) then
+                    failwithf "engine snapshot self-test: invalid VM output: %s" text
+                if text <> expected then
+                    failwithf "engine snapshot self-test: VM output differs from .NET oracle\nVM: %s\n.NET: %s" text expected
+                printfn "[engine-snapshot] self-test matched .NET oracle (%d ops)" (text.Split('\n').Length)
+                installerThunks, documentAddr, tRuntime, tEngine)
+        printfn "[engine-snapshot] ready %s: %d installer thunks, engine dispatch 0x%X; runtime+installers %d ms, engine (FCS) %d ms"
+            snapPath installerThunks addr tRuntime tEngine
+        0)
 // A VM document owns a full, checkpointed JIT world. Native callbacks see only
 // this document's host resource session, never DOM/layout objects or VM pointers.
 type Frame =
